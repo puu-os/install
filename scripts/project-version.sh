@@ -3,6 +3,7 @@
 # shellcheck shell=sh
 
 read_project_version() {
-  sed -n 's/^[[:space:]]*VERSION[[:space:]]*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
-    "${1:-CMakeLists.txt}" | head -1
+  awk '/^\[package\]$/ { package = 1; next } /^\[/ { package = 0 }
+    package && /^version = "[0-9]+\.[0-9]+\.[0-9]+"$/ { split($0, part, "\""); print part[2]; exit }' \
+    "$1"
 }

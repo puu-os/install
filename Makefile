@@ -1,38 +1,45 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) Opinsys Oy 2026
 
-CMAKE ?= cmake
-BUILDDIR ?= build
+CARGO ?= cargo
+CARGO_ZIGBUILD ?= cargo-zigbuild
+CONTAINER ?= docker
+CARGO_TARGET_DIR ?= $(CURDIR)/build/rust
+export CARGO CARGO_ZIGBUILD CARGO_TARGET_DIR
 
-.PHONY: default help all setup check ci format package container-build publish clean
+.PHONY: default help all check clippy test ci format package container-build publish clean
 
 default: help
 
 help: ## Show this help
 	@awk -F ':[^#]*## ?' '/^[a-z_-]+:[^#]*##/{printf "  make %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-setup: ## Configure the build directory
-	$(CMAKE) -S . -B $(BUILDDIR)
+all: ## Build the project
+	$(CARGO) build --locked
 
-all: setup ## Build the project
-	$(CMAKE) --build $(BUILDDIR)
+clippy: ## Lint the installer
+	$(CARGO) clippy --locked --all-targets -- -D warnings
 
-check: all ## Run checks
+check: clippy ## Check formatting and lint the installer
+	$(CARGO) fmt --all -- --check
+
+test: ## Test the installer
+	$(CARGO) test --locked
 
 ci: ## Run the local CI script
 	./scripts/ci.sh
 
-format: ## Reformat the sources in place
-	find src -name '*.cc' -o -name '*.h' | xargs clang-format -i
+format: ## Reformat the Rust sources
+	$(CARGO) fmt --all
 
-package: ## Package multi-architecture AppImages and npm binaries
-	./scripts/package-all.sh
+package: ## Package static Linux binaries from clean HEAD for x64 and arm64
+	./scripts/package.sh $(PACKAGE_ARGS)
 
-container-build: ## Build OCI container image
+container-build: ## Build and check the installer in Linux containers
 	CONTAINER="$(CONTAINER)" ./scripts/build.sh
 
 publish: ## Publish a GitHub release
 	./scripts/publish.sh "$(VERSION)"
 
-clean: ## Remove build artifacts
-	$(RM) -r $(BUILDDIR)
+clean: ## Remove Cargo build artifacts
+	$(CARGO) clean

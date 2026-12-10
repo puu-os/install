@@ -62,8 +62,8 @@ jobs:
           smoke_dir="$(mktemp -d)"
           trap 'rm -rf "$smoke_dir"' EXIT
           tar -xzf "$RUNNER_TEMP/npm-release/puu-install-linux-x64-$VERSION.tgz" \
-            -C "$smoke_dir" package/bin/puu-install.AppImage
-          actual="$("$smoke_dir/package/bin/puu-install.AppImage" --version)"
+             -C "$smoke_dir" package/bin/puu-install
+          actual="$("$smoke_dir/package/bin/puu-install" --version)"
           test "$actual" = "puu-install $VERSION"
       - name: Publish exact tarballs to npm with provenance
         env:

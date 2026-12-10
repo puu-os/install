@@ -30,9 +30,7 @@ build_args=(build)
 run_args=(--rm --volume "${PWD}:/workspace"
   --cpus "${CONTAINER_CPUS}" --memory "${CONTAINER_MEMORY}"
   --user "$(id -u):$(id -g)"
-  --env GIT_CONFIG_COUNT=1
-  --env GIT_CONFIG_KEY_0=safe.directory
-  --env GIT_CONFIG_VALUE_0=/workspace)
+  --env CARGO_HOME=/tmp/cargo)
 
 if [[ "$engine" == container ]]; then
   "${CONTAINER}" system status >/dev/null 2>&1 || "${CONTAINER}" system start
@@ -58,8 +56,7 @@ for arch in arm64 amd64; do
   printf '==> run CI for %s\n' "$platform"
   # Separate build trees prevent caches and binaries crossing architectures.
   if ! "${CONTAINER}" run "${run_args[@]}" "${platform_args[@]}" \
-    --env "BUILDDIR=build/$arch" \
-    --env "SANITIZE_BUILDDIR=build-sanitize/$arch" \
+    --env "CARGO_TARGET_DIR=/workspace/build/rust-$arch" \
     "$image" scripts/ci.sh; then
     printf 'CI failed for %s\n' "$platform" >&2
     status=1

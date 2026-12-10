@@ -3,7 +3,7 @@
 
 # puu-install
 
-`puu-install` is a standalone installer for bootc based operating systems.
+`puu-install` is a standalone installer for bootc-based operating systems.
 
 ## Deployment configuration
 
@@ -37,25 +37,39 @@ homed:
   groups: []
   identityPath: /var/lib/firstboot/homed-identity.json
   sessionLauncher: ""      # omitted from user record when empty
-seeds: []                  # list of {name, target, liveStore, syncHelper, manifestPath}
+# Seed fields: name, target, liveStore, syncHelper, manifestPath.
+seeds: []
 k3s: null                  # optional {role, serverUrl, nodeName}
 kernelArgs: []
 serialConsole: {}          # map of machine name -> console
 ```
 Optional K3s token must be passed via `--k3s-token-file`.
 
+## Installation
+
+Download the statically linked musl executable for Linux x86-64 or ARM64, or
+install the npm launcher with `npm install -g @puu/install`. The launcher
+selects the same executable from the optional platform dependency.
+
+Run as root on the live system with `bootc`, `bootctl`, `mkfs.fat`, `mkfs.xfs`,
+`mke2fs`, and (for hibernation) `mkswap` installed. Discovery by filesystem
+label uses udev metadata. On systems without udev, pass `--source-image` or
+place `image.tar` in the configured source mount directory. Secure Boot
+enrollment requires firmware Setup Mode. The installer erases the selected
+drive after confirmation. Installation logs are written to
+`/run/puu-install/install.log`.
+
 ## Development
 
-For native development on Linux:
+Use Rust 1.95 or newer, a C toolchain, Make, and Perl (for vendored OpenSSL).
+Run `make ci` to format-check, lint, build, and smoke-test the CLI; it also
+requires ShellCheck.
 
-- Install the build dependencies listed in `Dockerfile`.
-- Install `abseil-cpp` for foundational C++ utilities:
-  - Debian/Ubuntu: `libabsl-dev`.
-  - Fedora: `abseil-cpp-devel`.
-- Follow [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html).
-- Vendor dependencies other than Abseil and the existing platform libraries with
-  [FetchContent](https://cmake.org/cmake/help/latest/module/FetchContent.html),
-  pinned to hash-checked upstream release tarballs.
+Install Zig, `cargo-zigbuild`, both `*-unknown-linux-musl` Rust targets
+(`x86_64` and `aarch64`), Node.js, and GNU binutils for `make package`.
+Packaging uses a clean Git revision and stages the verified static ELF files
+and checksum sidecars in `artifacts/` and the binaries in `npm/*/bin/`.
+For unattested local builds, run `make package PACKAGE_ARGS=--working-tree`.
 
 ## Licensing
 

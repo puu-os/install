@@ -1,8 +1,6 @@
 /build/
 /build-sanitize/
-/build-appimage/
-subprojects/
+/target/
 /artifacts/
 /node_modules/
 /npm/*/bin/
-/appimage/build/

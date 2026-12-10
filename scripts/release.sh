@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) Opinsys Oy 2026
 #
-# Bumps the project version in CMakeLists.txt, verifies the tree builds and
+# Bumps the project version in Cargo.toml, verifies the tree builds and
 # tests clean, then creates a signed release tag.
 
 set -euo pipefail
@@ -29,7 +29,8 @@ committed=0
 signing_check_tag=""
 
 release_files=(
-	CMakeLists.txt
+	Cargo.toml
+	Cargo.lock
 	package.json
 	npm/linux-x64/package.json
 	npm/linux-arm64/package.json
@@ -43,7 +44,7 @@ cleanup() {
 			"refs/tags/$signing_check_tag" >/dev/null; then
 		git tag -d "$signing_check_tag" >/dev/null 2>&1 || true
 	fi
-	rm -f CMakeLists.txt.next
+	rm -f Cargo.toml.next
 	if (( status != 0 && !committed )); then
 		git restore -- "${release_files[@]}" 2>/dev/null || true
 	fi
@@ -78,8 +79,8 @@ git tag -d "$signing_check_tag" >/dev/null
 signing_check_tag=""
 
 pkg=puu-install
-cur_ver="$(read_project_version CMakeLists.txt)"
-[[ -n "$cur_ver" ]] || die "cannot find version in CMakeLists.txt"
+cur_ver="$(read_project_version Cargo.toml)"
+[[ -n "$cur_ver" ]] || die "cannot find version in Cargo.toml"
 
 [[ "$cur_ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] \
 	|| die "cannot parse version components from: $cur_ver"
@@ -90,16 +91,15 @@ cur_c="${BASH_REMATCH[3]}"
 ver_gt "$next_a" "$next_b" "$next_c" "$cur_a" "$cur_b" "$cur_c" \
 	|| die "$next_ver is not greater than current $cur_ver"
 
-awk -v cur="$cur_ver" -v nxt="$next_ver" '
-	!done && /^[[:space:]]*VERSION[[:space:]]/ {
-		sub("VERSION " cur, "VERSION " nxt)
-		done = 1
-	}
+awk -v nxt="$next_ver" '
+	/^\[package\]$/ { package = 1 }
+	package && /^version = / { $0 = "version = \"" nxt "\""; package = 0 }
 	{ print }
-' CMakeLists.txt > CMakeLists.txt.next
-mv CMakeLists.txt.next CMakeLists.txt
-[[ "$(read_project_version CMakeLists.txt)" == "$next_ver" ]] \
-	|| die "failed to update version in CMakeLists.txt"
+' Cargo.toml > Cargo.toml.next
+mv Cargo.toml.next Cargo.toml
+[[ "$(read_project_version Cargo.toml)" == "$next_ver" ]] \
+	|| die "failed to update version in Cargo.toml"
+"${CARGO:-cargo}" update --offline -p puu-install
 
 node -e '
 	const fs = require("node:fs");

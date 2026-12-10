@@ -1,5 +1,0 @@
-#!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-or-later
-# Copyright (C) Opinsys Oy 2026
-
-exec "$APPDIR/usr/bin/puu-install" "$@"

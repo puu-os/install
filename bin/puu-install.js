@@ -36,12 +36,12 @@ function resolveBinary() {
     }
   }
 
-  const imagePath = path.join(packageDir, 'bin', 'puu-install.AppImage');
-  if (!fs.existsSync(imagePath)) {
-    throw new Error(`AppImage not found: ${imagePath}`);
+  const binary = path.join(packageDir, 'bin', 'puu-install');
+  if (!fs.existsSync(binary)) {
+    throw new Error(`installer binary not found: ${binary}`);
   }
 
-  return imagePath;
+  return binary;
 }
 
 try {

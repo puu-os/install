@@ -13,7 +13,9 @@ source "$script_dir/project-version.sh"
 # shellcheck source=sha256.sh
 source "$script_dir/sha256.sh"
 
-FILE="${FILE:-file}"
+# shellcheck source=static-elf.sh
+source "$script_dir/static-elf.sh"
+
 GH="${GH:-gh}"
 NODE="${NODE:-node}"
 NPM="${NPM:-npm}"
@@ -124,7 +126,7 @@ stage_github_release() {
   local asset name downloaded
   local missing=()
   local assets=()
-  for pattern in "$workdir"/release/*.AppImage "$workdir"/release/*.sha256 \
+  for pattern in "$workdir"/release/*.elf "$workdir"/release/*.sha256 \
     "$workdir"/release/*.commit "$workdir"/release/*.tgz "$workdir"/release/SHA256SUMS; do
     [[ -f "$pattern" ]] && assets+=("$pattern")
   done
@@ -221,7 +223,7 @@ complete_release() {
   printf 'published puu-install %s\n' "$version"
 }
 
-for command in "$GH" "$NODE" "$NPM" git tar "$FILE"; do
+for command in "$GH" "$NODE" "$NPM" git tar "$READELF"; do
   require_command "$command"
 done
 
@@ -241,9 +243,9 @@ if [[ -z "$version" ]]; then
 fi
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid version: $version"
 
-project_version="$(read_project_version CMakeLists.txt)"
+project_version="$(read_project_version Cargo.toml)"
 [[ "$project_version" == "$version" ]] \
-  || die "CMakeLists.txt version $project_version does not match $version"
+  || die "Cargo.toml version $project_version does not match $version"
 
 package_version="$($NODE -p "require('./package.json').version")"
 [[ "$version" == "$package_version" ]] \
@@ -297,14 +299,9 @@ printf 'validating packaged artifacts from tag %s\n' "$version"
 missing=()
 npm_package_dirs=()
 for platform in "${platforms[@]}"; do
-  binary="puu-install.AppImage"
-  case "$platform" in
-    linux-arm64) expected_arch=aarch64 ;;
-    linux-x64)   expected_arch=x86-64 ;;
-  esac
-
+  binary="puu-install"
   source_bin="npm/$platform/bin/$binary"
-  asset="puu-install-$version-$platform.AppImage"
+  asset="puu-install-$version-$platform.elf"
   asset_path="artifacts/$asset"
   checksum_path="$asset_path.sha256"
   commit_path="$asset_path.commit"
@@ -323,13 +320,7 @@ for platform in "${platforms[@]}"; do
   [[ "$(<"$commit_path")" == "$tag_commit" ]] \
     || die "$asset was not built from tag $version"
 
-  description="$("$FILE" -b "$source_bin")"
-  [[ "${description,,}" == *"$expected_arch"* ]] \
-    || die "$source_bin has the wrong architecture: $description"
-
-  magic="$(od -An -tx1 -j8 -N3 "$source_bin" | tr -d ' \n')"
-  [[ "$magic" == 414902 || "$magic" == 000000 ]] \
-    || die "$source_bin is not a valid AppImage (magic: $magic)"
+  check_static_elf "$platform" "$source_bin"
   cmp "$source_bin" "$asset_path" >/dev/null \
     || die "$source_bin differs from $asset_path"
 
@@ -359,7 +350,7 @@ NPM="$NPM" NODE="$NODE" scripts/publish-npm-provenance.sh preflight "$version" "
 (
   cd "$workdir/release"
   rm -f SHA256SUMS
-  for f in *.AppImage *.tgz; do
+  for f in *.elf *.tgz; do
     [[ -f "$f" ]] || continue
     "${SHA256[@]}" "$f"
   done | sort -k2 > SHA256SUMS

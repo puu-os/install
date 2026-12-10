@@ -7,129 +7,90 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=project-version.sh
 source "$script_dir/project-version.sh"
+# shellcheck source=sha256.sh
+source "$script_dir/sha256.sh"
+# shellcheck source=static-elf.sh
+source "$script_dir/static-elf.sh"
 
-FILE="${FILE:-file}"
+CARGO_ZIGBUILD="${CARGO_ZIGBUILD:-cargo-zigbuild}"
 NODE="${NODE:-node}"
-
-require_command() {
-  command -v "$1" >/dev/null 2>&1 || {
-    printf 'required command not found: %s\n' "$1" >&2
-    exit 1
-  }
-}
-
-for command in "$FILE" "$NODE" git tar; do
-  require_command "$command"
+for command in "$CARGO_ZIGBUILD" "$NODE" "$READELF" zig git tar perl make; do
+  command -v "$command" >/dev/null || { printf 'required command not found: %s\n' "$command" >&2; exit 1; }
 done
-if ! command -v sha256sum >/dev/null 2>&1 && \
-  ! command -v shasum >/dev/null 2>&1; then
+command -v sha256sum >/dev/null || command -v shasum >/dev/null || {
   printf 'required command not found: sha256sum or shasum\n' >&2
   exit 1
-fi
-
-[[ "$(uname -s)" == Linux ]] || {
-  printf 'AppImages must be packaged on Linux\n' >&2
-  exit 1
 }
 
-case "$(uname -m)" in
-x86_64)
-  host_platform=linux-x64
-  file_arch=x86-64
-  ;;
-aarch64|arm64)
-  host_platform=linux-arm64
-  file_arch=aarch64
-  ;;
-*)
-  printf 'unsupported architecture: %s\n' "$(uname -m)" >&2
-  exit 1
-  ;;
-esac
-platform="${1:-$host_platform}"
-[[ "$platform" == "$host_platform" ]] || {
-  printf '%s must be packaged on %s (this host is %s)\n' \
-    "$platform" "$platform" "$host_platform" >&2
-  exit 1
-}
+cd "$script_dir/.."
+root="$PWD"
+build="${CARGO_TARGET_DIR:-$root/build/rust}"
+[[ "$build" == /* ]] || build="$root/$build"
+output="${PACKAGE_OUTPUT_ROOT:-$root}"
+[[ "$output" == /* ]] || output="$root/$output"
+mkdir -p "$build"
+work="$(mktemp -d "$build/package.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
 
-repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || {
-  printf 'not inside a Git repository\n' >&2
-  exit 1
-}
-cd "$repo_root"
-output_root="${PACKAGE_OUTPUT_ROOT:-$repo_root}"
-[[ "$output_root" == /* ]] || output_root="$repo_root/$output_root"
-
-work="$(mktemp -d)"
-cleanup() {
-  local status=$?
-  rm -rf "$work"
-  return "$status"
-}
-trap cleanup EXIT
-
-head_commit="$(git rev-parse HEAD)"
-git archive "$head_commit" | tar -x -C "$work"
-version="$(read_project_version "$work/CMakeLists.txt")"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-  printf 'invalid CMakeLists.txt version in HEAD: %s\n' "$version" >&2
-  exit 1
-}
-package_version="$("$NODE" -e \
-  'process.stdout.write(require(process.argv[1]).version)' \
-  "$work/package.json")"
-[[ "$package_version" == "$version" ]] || {
-  printf 'package.json version %s does not match CMakeLists.txt %s in HEAD\n' \
-    "$package_version" "$version" >&2
-  exit 1
-}
-
-package_path="npm/$platform"
-archived_package="$work/$package_path/package.json"
-[[ -f "$archived_package" ]] || {
-  printf 'HEAD is missing %s/package.json\n' "$package_path" >&2
-  exit 1
-}
-platform_version="$("$NODE" -e \
-  'process.stdout.write(require(process.argv[1]).version)' \
-  "$archived_package")"
-[[ "$platform_version" == "$version" ]] || {
-  printf '%s version %s does not match HEAD version %s\n' \
-    "$package_path" "$platform_version" "$version" >&2
-  exit 1
-}
-printf 'packaging HEAD (%s) for %s\n' "$version" "$platform"
-
-asset="puu-install-$version-$platform.AppImage"
-source_image="$work/$asset"
-(
-  cd "$work"
-  scripts/build-appimage.sh "$platform" "$source_image"
-)
-
-description="$($FILE -b "$source_image")"
-printf '%s\n' "$description"
-[[ "${description,,}" == *"$file_arch"* ]] || {
-  printf 'AppImage has the wrong architecture: %s\n' "$description" >&2
-  exit 1
-}
-
-package_output="$output_root/npm/$platform"
-artifact_output="$output_root/artifacts"
-rm -rf "${package_output:?}/bin"
-mkdir -p "$package_output/bin" "$artifact_output"
-cp "$source_image" "$package_output/bin/puu-install.AppImage"
-chmod 755 "$package_output/bin/puu-install.AppImage"
-scripts/run-appimage.sh "$package_output/bin/puu-install.AppImage" --version >/dev/null
-cp "$source_image" "$artifact_output/$asset"
-
-if command -v sha256sum >/dev/null 2>&1; then
-  digest="$(sha256sum "$artifact_output/$asset")"
+commit=""
+if [[ "${1:-}" == --working-tree ]]; then
+  shift
+  src="$root"
 else
-  digest="$(shasum -a 256 "$artifact_output/$asset")"
+  [[ -z "$(git status --porcelain)" ]] || {
+    printf 'working tree must be clean (use --working-tree for an unattested build)\n' >&2
+    exit 1
+  }
+  commit="$(git rev-parse HEAD)"
+  src="$work/src"
+  mkdir "$src"
+  git archive "$commit" | tar -xf - -C "$src"
 fi
-printf '%s  %s\n' "${digest%% *}" "$asset" >"$artifact_output/$asset.sha256"
-printf '%s\n' "$head_commit" >"$artifact_output/$asset.commit"
-printf 'packaged %s -> %s/bin/puu-install.AppImage and %s/%s\n' \
-  "$platform" "$package_output" "$artifact_output" "$asset"
+
+version="$(read_project_version "$src/Cargo.toml")"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+platforms=("$@")
+if (($# == 0)); then platforms=(linux-x64 linux-arm64); fi
+for platform in "${platforms[@]}"; do
+  case "$platform" in
+    linux-x64) arch=x86_64 ;;
+    linux-arm64) arch=aarch64 ;;
+    *) printf 'unsupported platform: %s\n' "$platform" >&2; exit 1 ;;
+  esac
+  target="$arch-unknown-linux-musl"
+  "$NODE" -e '
+    const [mainPath, platformPath, version] = process.argv.slice(1);
+    const main = require(mainPath);
+    const platform = require(platformPath);
+    if (main.version !== version || platform.version !== version ||
+        main.optionalDependencies[platform.name] !== version) {
+      throw new Error("npm versions do not match Cargo.toml (" + version + ")");
+    }
+  ' "$src/package.json" "$src/npm/$platform/package.json" "$version"
+  (
+    cd "$src"
+    "$CARGO_ZIGBUILD" zigbuild --locked --release --target "$target" --target-dir "$build"
+  )
+  binary="$build/$target/release/puu-install"
+  check_static_elf "$platform" "$binary"
+  asset="puu-install-$version-$platform.elf"
+  install -Dm755 "$binary" "$work/artifacts/$asset"
+  write_sha256_sidecar "$work/artifacts/$asset"
+  if [[ -n "$commit" ]]; then printf '%s\n' "$commit" >"$work/artifacts/$asset.commit"; fi
+done
+
+for platform in "${platforms[@]}"; do
+  asset="puu-install-$version-$platform.elf"
+  install -Dm755 "$work/artifacts/$asset" "$output/npm/$platform/bin/puu-install"
+  install -Dm755 "$work/artifacts/$asset" "$output/artifacts/$asset"
+  install -m644 "$work/artifacts/$asset.sha256" "$output/artifacts/$asset.sha256"
+  if [[ -n "$commit" ]]; then
+    install -m644 "$work/artifacts/$asset.commit" "$output/artifacts/$asset.commit"
+  else
+    rm -f -- "$output/artifacts/$asset.commit"
+  fi
+done
+(
+  cd "$output/artifacts"
+  sort -k2 puu-install-"$version"-linux-*.elf.sha256 > SHA256SUMS
+)

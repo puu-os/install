@@ -4,50 +4,28 @@
 
 set -euo pipefail
 
-CMAKE="${CMAKE:-cmake}"
-BUILDDIR="${BUILDDIR:-build}"
-SANITIZE_BUILDDIR="${SANITIZE_BUILDDIR:-build-sanitize}"
-CLANG_FORMAT="${CLANG_FORMAT:-clang-format}"
-
-die() {
-  printf '%s\n' "$1" >&2
-  exit 1
-}
-
-require_command() {
-  command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
-}
-
-for executable in "$CMAKE" ninja git; do
-  require_command "$executable"
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+CARGO="${CARGO:-cargo}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/build/rust}"
+for tool in "$CARGO" shellcheck; do
+  command -v "$tool" >/dev/null || { printf 'required command not found: %s\n' "$tool" >&2; exit 1; }
 done
 
-repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" \
-  || die "not inside a Git repository"
-cd "$repo_root"
+"$CARGO" fmt --all -- --check
+"$CARGO" clippy --locked --all-targets -- -D warnings
+"$CARGO" test --locked
+"$CARGO" build --locked
+shellcheck -x -P SCRIPTDIR scripts/*.sh
+awk 'length > 80 { print FILENAME ":" FNR ": line exceeds 80 columns"; err = 1 }
+     END { exit err }' README.md npm/*/README.md
 
-printf '==> cmake configure\n'
-"$CMAKE" -S . -B "$BUILDDIR" -G Ninja --fresh
-
-printf '==> build\n'
-"$CMAKE" --build "$BUILDDIR"
-
-if command -v "$CLANG_FORMAT" >/dev/null 2>&1; then
-  printf '==> clang-format --dry-run\n'
-  find src \( -name '*.cc' -o -name '*.h' \) -print0 \
-    | xargs -0 "$CLANG_FORMAT" --dry-run --Werror
-else
-  printf 'clang-format not found; skipping the format check\n' >&2
+# CLI smoke checks must not reach drive discovery or writes.
+# shellcheck source=project-version.sh
+source scripts/project-version.sh
+binary="$CARGO_TARGET_DIR/debug/puu-install"
+[[ "$("$binary" --version)" == "puu-install $(read_project_version Cargo.toml)" ]]
+"$binary" --help >/dev/null
+if "$binary" --k3s-role invalid; then
+  printf 'invalid k3s role was accepted\n' >&2
+  exit 1
 fi
-
-if command -v shellcheck >/dev/null 2>&1; then
-  printf '==> shellcheck\n'
-  git ls-files '*.sh' | xargs shellcheck -x
-else
-  printf 'shellcheck not found; skipping the shell lint check\n' >&2
-fi
-
-printf '==> asan/ubsan build\n'
-"$(dirname "$0")/sanitize-ci.sh"
-
-printf 'local CI passed\n'
