@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) Opinsys Oy 2026
+
+[package]
+name = "puu-install"
+version = "1.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-2.0-or-later"
+description = "Standalone installer for bootc-based operating systems"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+authenticode = { version = "0.6", features = ["object", "std"] }
+blockdev = "0.6.2"
+clap = { version = "4.6", features = ["derive", "env"] }
+cms = "0.2"
+der = { version = "0.7", features = ["std"] }
+dialoguer = { version = "0.12", default-features = false, features = ["fuzzy-select", "password"] }
+digest = "0.10"
+gpt = "4.1"
+hex = "0.4"
+indicatif = { version = "0.18", default-features = false }
+nix = { version = "0.32", features = ["fs", "ioctl", "mount", "process", "reboot", "sched", "signal", "user"] }
+object = { version = "0.39", default-features = false, features = ["pe", "read_core", "std", "unaligned"] }
+openssl = { version = "0.10", features = ["vendored"] }
+path-clean = "1.0"
+scopeguard = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_norway = "0.9"
+spki = "0.7"
+tar = { version = "0.4", default-features = false }
+uuid = "1"
+walkdir = "2.5"
+which = "8.0"
+x509-cert = "0.2"
+zeroize = "1.8"
+
+[profile.release]
+strip = true

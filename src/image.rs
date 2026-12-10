@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) Opinsys Oy 2026
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::num::NonZeroU64;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use nix::mount::MsFlags;
+use nix::sys::stat::makedev;
+use openssl::sha::sha256;
+use serde::Deserialize;
+
+use crate::config::{Image, digest_hex, image_ref};
+use crate::system::Mounts;
+
+const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
+
+pub(crate) struct ImageSource {
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) target: String,
+    pub(crate) version: Option<String>,
+    archive_name: Option<String>,
+}
+
+pub(crate) struct VerifiedImage<'a> {
+    pub(crate) source: Option<String>,
+    pub(crate) target: &'a str,
+    pub(crate) estimated_bytes: Option<NonZeroU64>,
+}
+
+#[derive(Default, Deserialize)]
+struct Sidecar {
+    target_imgref: Option<String>,
+    version: Option<String>,
+    imgref: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Index {
+    manifests: Vec<Descriptor>,
+}
+
+#[derive(Deserialize)]
+struct Descriptor {
+    digest: String,
+    #[serde(default)]
+    annotations: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    layers: Vec<Layer>,
+}
+
+#[derive(Deserialize)]
+struct Layer {
+    size: Option<u64>,
+}
+
+impl ImageSource {
+    pub(crate) fn discover(
+        config: &Image,
+        given: Option<PathBuf>,
+        mounts: &mut Mounts,
+    ) -> Result<Self> {
+        let path = match given {
+            Some(path) => {
+                let path = path
+                    .canonicalize()
+                    .with_context(|| format!("find source image {}", path.display()))?;
+                ensure!(
+                    path.is_file() || path.is_dir(),
+                    "source image is not a regular file or directory"
+                );
+                Some(path)
+            }
+            None => default_source(config, mounts)?,
+        };
+        let sidecar = if let Some(path) = path.as_deref() {
+            let sidecar = path.with_file_name("image.manifest");
+            match File::open(&sidecar) {
+                Ok(file) => serde_json::from_slice::<Sidecar>(&read_manifest(file)?)
+                    .with_context(|| format!("parse {}", sidecar.display()))?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Sidecar::default(),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("open {}", sidecar.display()));
+                }
+            }
+        } else {
+            Sidecar::default()
+        };
+        let target = sidecar.target_imgref.or_else(|| config.target_img_ref.clone())
+            .context("no target image reference: set image.targetImgRef or target_imgref in image.manifest")?;
+        image_ref(&target)?;
+        let archive_name = sidecar
+            .imgref
+            .map(|name| name.strip_prefix("oci:").unwrap_or(&name).to_owned())
+            .filter(|name| !name.is_empty());
+        let source = Self {
+            path,
+            target,
+            version: sidecar.version.filter(|v| !v.is_empty()),
+            archive_name,
+        };
+        source.reference()?;
+        Ok(source)
+    }
+
+    pub(crate) fn reference(&self) -> Result<Option<String>> {
+        self.path
+            .as_deref()
+            .map(|path| {
+                let path_text = path.to_str().context("source image path is not UTF-8")?;
+                let reference = if path.is_dir() {
+                    format!("dir:{path_text}")
+                } else if let Some(name) = &self.archive_name {
+                    format!("oci-archive:{path_text}:{name}")
+                } else {
+                    format!("oci-archive:{path_text}")
+                };
+                image_ref(&reference)?;
+                Ok(reference)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn verify(&self, config: &Image) -> Result<VerifiedImage<'_>> {
+        let estimated_bytes = self
+            .path
+            .as_deref()
+            .map(|source| self.verify_local(source, config))
+            .transpose()?
+            .flatten();
+        Ok(VerifiedImage {
+            source: self.reference()?,
+            target: &self.target,
+            estimated_bytes,
+        })
+    }
+
+    fn verify_local(&self, source: &Path, config: &Image) -> Result<Option<NonZeroU64>> {
+        let expected = config
+            .expected_digest
+            .as_deref()
+            .context("image.expectedDigest is required for a local source")?;
+        let raw = raw_manifest(source, self.archive_name.as_deref())
+            .with_context(|| format!("read image manifest from {}", source.display()))?;
+        let actual = hex::encode(sha256(&raw));
+        ensure!(
+            actual.eq_ignore_ascii_case(digest_hex(expected)?),
+            "image manifest digest mismatch: expected {expected}, got sha256:{actual}"
+        );
+        Ok(estimated_install_bytes(source, &raw))
+    }
+}
+
+fn estimated_install_bytes(source: &Path, raw: &[u8]) -> Option<NonZeroU64> {
+    let manifest: Manifest = serde_json::from_slice(raw).ok()?;
+    let layers = manifest
+        .layers
+        .into_iter()
+        .filter_map(|layer| layer.size)
+        .try_fold(0_u64, u64::checked_add)?;
+    if layers == 0 {
+        return None;
+    }
+    let metadata = source.metadata().ok()?;
+    let archive_size = if metadata.is_file() {
+        metadata.len()
+    } else {
+        0
+    };
+    NonZeroU64::new(layers.checked_add(archive_size)?)
+}
+
+fn default_source(config: &Image, mounts: &mut Mounts) -> Result<Option<PathBuf>> {
+    let path = config.source_mount.join("image.tar");
+    if path.is_file() {
+        return Ok(Some(path));
+    }
+    let label = config
+        .source_label
+        .as_ref()
+        .context("no local image found and image.sourceLabel is disabled")?;
+    if Path::new("/run/.containerenv").exists()
+        || Path::new("/.dockerenv").exists()
+        || std::env::var_os("container").is_some_and(|value| !value.is_empty())
+    {
+        return Ok(None);
+    }
+    let device = Path::new("/dev/disk/by-label")
+        .join(udev_label(label))
+        .canonicalize()
+        .with_context(|| format!("find filesystem labelled {label:?}"))?;
+    let metadata = device
+        .metadata()
+        .with_context(|| format!("inspect {}", device.display()))?;
+    ensure!(
+        metadata.file_type().is_block_device(),
+        "{} is not a block device",
+        device.display()
+    );
+    let devices = blockdev::get_devices().context("read block device metadata")?;
+    let kind = devices
+        .iter_all()
+        .find(|entry| {
+            let id = entry.maj_min;
+            makedev(id.major.into(), id.minor.into()) == metadata.rdev()
+        })
+        .and_then(|entry| entry.fstype.as_deref())
+        .with_context(|| {
+            format!(
+                "udev did not identify the filesystem on {}",
+                device.display()
+            )
+        })?;
+    mounts.mount(
+        &device,
+        &config.source_mount,
+        Some(kind),
+        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        None,
+    )?;
+    ensure!(path.is_file(), "payload has no {}", path.display());
+    Ok(Some(path))
+}
+
+fn udev_label(label: &str) -> String {
+    label
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"#+-.:=@_".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("\\x{byte:02x}")
+            }
+        })
+        .collect()
+}
+
+fn read_manifest(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST,
+        "manifest exceeds {MAX_MANIFEST} bytes"
+    );
+    Ok(bytes)
+}
+
+fn read_entry(path: &Path, wanted: &Path) -> Result<Option<Vec<u8>>> {
+    let mut archive = tar::Archive::new(File::open(path)?);
+    for entry in archive.entries_with_seek()? {
+        let entry = entry?;
+        if entry.path()?.components().eq(wanted.components()) {
+            ensure!(
+                entry.header().entry_type().is_file(),
+                "archive entry {} is not a file",
+                wanted.display()
+            );
+            return read_manifest(entry).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn raw_manifest(source: &Path, name: Option<&str>) -> Result<Vec<u8>> {
+    if fs::metadata(source)?.is_dir() {
+        return read_manifest(File::open(source.join("manifest.json"))?);
+    }
+    let Some(index) = read_entry(source, Path::new("index.json"))? else {
+        ensure!(
+            name.is_none(),
+            "named OCI archive image requires index.json"
+        );
+        return read_entry(source, Path::new("manifest.json"))?
+            .context("archive has neither index.json nor manifest.json");
+    };
+    let index: Index = serde_json::from_slice(&index).context("parse OCI index.json")?;
+    let manifest = match name {
+        Some(name) => index
+            .manifests
+            .iter()
+            .find(|desc| {
+                desc.annotations
+                    .get("org.opencontainers.image.ref.name")
+                    .is_some_and(|value| value == name)
+            })
+            .with_context(|| format!("OCI index has no image named {name:?}"))?,
+        None => index
+            .manifests
+            .first()
+            .context("OCI index has no manifests")?,
+    };
+    let hex = digest_hex(&manifest.digest)?;
+    let path = Path::new("blobs/sha256").join(hex);
+    let data = read_entry(source, &path)?.with_context(|| format!("missing {}", path.display()))?;
+    if !hex.eq_ignore_ascii_case(&hex::encode(sha256(&data))) {
+        bail!("OCI manifest blob does not match index digest");
+    }
+    Ok(data)
+}

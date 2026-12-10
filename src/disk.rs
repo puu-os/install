@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) Opinsys Oy 2026
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use gpt::disk::LogicalBlockSize;
+use gpt::mbr::ProtectiveMBR;
+use gpt::partition::Partition;
+use gpt::partition_types;
+use nix::{ioctl_none_bad, ioctl_read_bad, libc};
+use uuid::Uuid;
+
+use crate::config::{Config, GIB, MIB};
+use crate::crypto;
+
+// Linux block ioctl numbers; BLKGETSIZE64 encodes the native size_t size.
+ioctl_read_bad!(
+    block_bytes,
+    nix::request_code_read!(0x12, 114, size_of::<usize>()),
+    u64
+);
+ioctl_read_bad!(block_sector, 0x1268, libc::c_int);
+ioctl_none_bad!(reread_partitions, 0x125f);
+
+pub(crate) struct Disk {
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) model: String,
+    pub(crate) unavailable: Option<String>,
+    identity: Identity,
+}
+
+#[derive(PartialEq, Eq)]
+struct Identity {
+    rdev: u64,
+    sysfs: PathBuf,
+    sequence: u64,
+}
+
+pub(crate) struct Layout {
+    pub(crate) esp: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) swap: Option<PathBuf>,
+    pub(crate) esp_id: Uuid,
+    pub(crate) esp_start: u64,
+    pub(crate) esp_size: u64,
+    pub(crate) home_id: Uuid,
+    pub(crate) swap_id: Option<Uuid>,
+}
+
+pub(crate) fn list() -> Result<Vec<Disk>> {
+    let mut disks = Vec::new();
+    for entry in fs::read_dir("/sys/block").context("list Linux block devices")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if ["loop", "ram", "zram", "sr", "fd", "md", "dm-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            continue;
+        }
+        let path = Path::new("/dev").join(name);
+        let meta = match path.metadata() {
+            Ok(meta) if meta.file_type().is_block_device() => meta,
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+        };
+        let identity = identity(meta.rdev())?;
+        let size = number(&identity.sysfs.join("size"))?
+            .checked_mul(512)
+            .context("disk size overflows")?;
+        let model = fs::read_to_string(identity.sysfs.join("device/model"))
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| name.into());
+        let unavailable = available(&path, &identity)
+            .err()
+            .map(|error| error.to_string());
+        disks.push(Disk {
+            path,
+            size,
+            model,
+            unavailable,
+            identity,
+        });
+    }
+    disks.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(disks)
+}
+
+fn number(path: &Path) -> Result<u64> {
+    (|| -> Result<u64> { Ok(fs::read_to_string(path)?.trim().parse()?) })()
+        .with_context(|| format!("read numeric value from {}", path.display()))
+}
+
+fn identity(rdev: u64) -> Result<Identity> {
+    let major = nix::sys::stat::major(rdev as libc::dev_t);
+    let minor = nix::sys::stat::minor(rdev as libc::dev_t);
+    let path = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
+    let sysfs = path
+        .canonicalize()
+        .with_context(|| format!("resolve {}", path.display()))?;
+    ensure!(
+        !sysfs.join("partition").try_exists()?,
+        "device is a partition, not a whole drive"
+    );
+    let sequence = number(&sysfs.join("diskseq"))?;
+    Ok(Identity {
+        rdev,
+        sysfs,
+        sequence,
+    })
+}
+
+fn available(path: &Path, identity: &Identity) -> Result<()> {
+    ensure!(number(&identity.sysfs.join("ro"))? == 0, "read-only drive");
+    let mut nodes = vec![identity.sysfs.clone()];
+    for entry in fs::read_dir(&identity.sysfs)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && entry.path().join("partition").try_exists()? {
+            nodes.push(entry.path());
+        }
+    }
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    let swaps = fs::read_to_string("/proc/swaps")?;
+    for node in nodes {
+        let device = fs::read_to_string(node.join("dev"))?;
+        ensure!(
+            !mounts
+                .lines()
+                .any(|line| line.split_ascii_whitespace().nth(2) == Some(device.trim())),
+            "mounted filesystem"
+        );
+        ensure!(
+            fs::read_dir(node.join("holders"))?
+                .next()
+                .transpose()?
+                .is_none(),
+            "held by another block device"
+        );
+        let devnode = Path::new("/dev").join(node.file_name().context("missing device name")?);
+        ensure!(
+            !swaps
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_ascii_whitespace().next())
+                .any(|active| Path::new(active) == devnode),
+            "active swap"
+        );
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EXCL | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open {} exclusively", path.display()))?;
+    Ok(())
+}
+
+pub(crate) fn swap_bytes() -> Result<u64> {
+    let ram = nix::sys::sysinfo::sysinfo()?.ram_total();
+    ensure!(ram != 0, "kernel reported no RAM");
+    let gib = ram as f64 / GIB as f64;
+    ((gib + gib.sqrt()).ceil() as u64)
+        .checked_mul(GIB)
+        .context("swap size overflows")
+}
+
+impl Disk {
+    pub(crate) fn partition(&self, config: &Config, swap: u64) -> Result<Layout> {
+        available(&self.path, &self.identity)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_EXCL | libc::O_NOFOLLOW)
+            .open(&self.path)
+            .with_context(|| format!("open {} exclusively", self.path.display()))?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.file_type().is_block_device() && identity(meta.rdev())? == self.identity,
+            "selected drive changed; select it again"
+        );
+        let mut bytes = 0;
+        let mut sector = 0;
+        // SAFETY: the open block descriptor and both correctly typed outputs live through ioctl.
+        unsafe {
+            block_bytes(file.as_raw_fd(), &mut bytes).context("get block device size")?;
+            block_sector(file.as_raw_fd(), &mut sector).context("get logical sector size")?;
+        }
+        let block_size = match sector {
+            512 => LogicalBlockSize::Lb512,
+            4096 => LogicalBlockSize::Lb4096,
+            _ => bail!("unsupported logical sector size {sector}"),
+        };
+        let sector = u64::try_from(sector)?;
+        ensure!(bytes == self.size, "selected drive size changed");
+        let minimum = config
+            .minimum_bytes()?
+            .checked_add(swap)
+            .context("drive capacity requirement overflows")?;
+        ensure!(
+            bytes >= minimum,
+            "drive is too small: {bytes} bytes, need {minimum}"
+        );
+        let count = bytes / sector;
+        let align = MIB / sector;
+        let last = count
+            .checked_sub((128_u64 * 128).div_ceil(sector) + 2)
+            .context("drive has no room for backup GPT")?;
+        let esp_start = align;
+        let esp_size = config.partitions.efi.div_ceil(sector);
+        let root_start = (esp_start + esp_size).div_ceil(align) * align;
+        let home_start = ((last + 1)
+            .checked_sub(config.partitions.home.div_ceil(sector))
+            .context("no room for home partition")?
+            / align)
+            * align;
+        let root_limit = (home_start
+            .checked_sub(swap.div_ceil(sector))
+            .context("no room for swap")?
+            / align)
+            * align;
+        ensure!(
+            root_limit.saturating_sub(root_start) >= config.partitions.root_min.div_ceil(sector),
+            "no room for root partition"
+        );
+        let esp_id = crypto::uuid()?;
+        let home_id = crypto::uuid()?;
+        let swap_id = (swap > 0).then(crypto::uuid).transpose()?;
+        let part_path = |n: u32| -> Result<PathBuf> {
+            let name = self
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid disk name")?;
+            let sep = if name.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+                "p"
+            } else {
+                ""
+            };
+            Ok(self.path.with_file_name(format!("{name}{sep}{n}")))
+        };
+        let create = |name: &str, part_type, part_guid, first_lba, last_lba| Partition {
+            part_type_guid: part_type,
+            part_guid,
+            first_lba,
+            last_lba,
+            flags: 0,
+            name: name.into(),
+        };
+        let mut partitions = BTreeMap::from([
+            (
+                1,
+                create(
+                    "EFI",
+                    partition_types::EFI,
+                    esp_id,
+                    esp_start,
+                    esp_start + esp_size - 1,
+                ),
+            ),
+            (
+                2,
+                create(
+                    "root",
+                    partition_types::LINUX_FS,
+                    crypto::uuid()?,
+                    root_start,
+                    root_limit - 1,
+                ),
+            ),
+        ]);
+        let mut home_n = 3;
+        let mut swap_path = None;
+        if swap_id.is_some() {
+            partitions.insert(
+                3,
+                create(
+                    "swap",
+                    partition_types::LINUX_SWAP,
+                    crypto::uuid()?,
+                    root_limit,
+                    home_start - 1,
+                ),
+            );
+            swap_path = Some(part_path(3)?);
+            home_n += 1;
+        }
+        partitions.insert(
+            home_n,
+            create(
+                "home",
+                partition_types::LINUX_FS,
+                crypto::uuid()?,
+                home_start,
+                last,
+            ),
+        );
+        let layout = Layout {
+            esp: part_path(1)?,
+            root: part_path(2)?,
+            home: part_path(home_n)?,
+            swap: swap_path,
+            esp_id,
+            esp_start,
+            esp_size,
+            home_id,
+            swap_id,
+        };
+        let mut gpt = gpt::GptConfig::new()
+            .writable(true)
+            .logical_block_size(block_size)
+            .create_from_device(file.try_clone()?, Some(crypto::uuid()?))?;
+        for part in partitions.values() {
+            wipe_signatures(&file, sector, part)?;
+        }
+        gpt.update_partitions(partitions)?;
+        let mbr_sectors = u32::try_from(count - 1).unwrap_or(u32::MAX);
+        ProtectiveMBR::with_lb_size(mbr_sectors).overwrite_lba0(&mut &file)?;
+        gpt.write()?;
+        file.sync_all()?;
+        // SAFETY: this ioctl takes no pointer; the block descriptor is still exclusive.
+        unsafe { reread_partitions(file.as_raw_fd()) }.context("reread the new partition table")?;
+        drop(file);
+        layout.wait_for_devices()?;
+        Ok(layout)
+    }
+}
+
+fn wipe_signatures(file: &File, sector: u64, part: &Partition) -> Result<()> {
+    let start = part.first_lba * sector;
+    let length = (part.last_lba - part.first_lba + 1) * sector;
+    let count = length.min(MIB);
+    let zeros = vec![0; usize::try_from(count)?];
+    file.write_all_at(&zeros, start)?;
+    if length > count {
+        file.write_all_at(&zeros, start + length - count)?;
+    }
+    Ok(())
+}
+
+impl Layout {
+    fn wait_for_devices(&self) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(30);
+        for part in [&self.esp, &self.root, &self.home]
+            .into_iter()
+            .chain(self.swap.iter())
+        {
+            while !part
+                .metadata()
+                .is_ok_and(|meta| meta.file_type().is_block_device())
+            {
+                ensure!(
+                    Instant::now() < until,
+                    "partition device {} did not appear",
+                    part.display()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        Ok(())
+    }
+}

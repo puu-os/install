@@ -1,0 +1,758 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) Opinsys Oy 2026
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::num::NonZeroU64;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use nix::mount::{MsFlags, mount};
+use nix::sched::{CloneFlags, unshare};
+use nix::sys::statvfs::statvfs;
+use nix::unistd::{chdir, chroot, setsid, sync};
+use serde::Serialize;
+use walkdir::WalkDir;
+use zeroize::Zeroizing;
+
+use crate::config::{Config, K3s, Role, Seed};
+use crate::crypto;
+use crate::disk::Disk;
+use crate::firmware;
+use crate::image::{ImageSource, VerifiedImage};
+use crate::password;
+use crate::system::{self, Log, Mounts, RUN};
+
+const TARGET: &str = "/run/puu-install/target";
+const DEPLOYMENT: &str = "/run/puu-install/deployment";
+const ESP: &str = "/run/puu-install/esp";
+const VAR_TMP: &str = "/var/tmp";
+const HEARTBEAT: Duration = Duration::from_secs(30);
+pub(crate) const BOOTC_CHILD: &str = "--internal-bootc-child";
+
+pub(crate) struct Options {
+    pub(crate) disk: Disk,
+    pub(crate) swap: u64,
+    pub(crate) secure_boot: bool,
+    pub(crate) username: String,
+    pub(crate) shell: &'static str,
+    pub(crate) password: Zeroizing<String>,
+}
+
+pub(crate) fn run(
+    config: &Config,
+    image: &ImageSource,
+    token: &str,
+    options: Options,
+    mut progress: impl FnMut(&str) -> Result<()>,
+    mut deployment_progress: impl FnMut(Option<u64>),
+) -> Result<()> {
+    let mut log = Log::open()?;
+    let mut step = |name: &str, log: &mut Log| -> Result<()> {
+        log.line(name)?;
+        progress(name)
+    };
+    step("Verify dependencies and image", &mut log)?;
+    let mut commands = BTreeMap::new();
+    for program in ["bootc", "bootctl", "mkfs.fat", "mkfs.xfs", "mke2fs"]
+        .into_iter()
+        .chain((options.swap != 0).then_some("mkswap"))
+    {
+        commands.insert(program, system::resolve_program(OsStr::new(program))?);
+    }
+    let command = |name: &str| {
+        commands
+            .get(name)
+            .map(Command::new)
+            .with_context(|| format!("missing resolved program {name}"))
+    };
+    if options.secure_boot {
+        ensure!(
+            firmware::setup_mode()? == Some(true),
+            "firmware is not in Secure Boot Setup Mode"
+        );
+    }
+    let verified = image.verify(&config.image)?;
+    let esp_volume_id = hex::encode(crypto::random::<4>()?);
+    let root_uuid = format!("uuid={}", crypto::uuid()?);
+    step("Partition drive", &mut log)?;
+    let layout = options.disk.partition(config, options.swap)?;
+    step("Format target filesystems", &mut log)?;
+    log.run(
+        command("mkfs.fat")?
+            .args(["-F32", "-n", "EFI", "-i", &esp_volume_id])
+            .arg(&layout.esp),
+    )?;
+    log.run(
+        command("mkfs.xfs")?
+            .args(["-f", "-L", &config.labels.root, "-m", &root_uuid])
+            .arg(&layout.root),
+    )?;
+    log.run(
+        command("mke2fs")?
+            .args([
+                "-t",
+                "ext4",
+                "-O",
+                "encrypt",
+                "-F",
+                "-L",
+                &config.labels.home,
+                "-U",
+                &layout.home_id.to_string(),
+            ])
+            .arg(&layout.home),
+    )?;
+    if let Some((device, id)) = layout.swap.as_ref().zip(layout.swap_id) {
+        log.run(
+            command("mkswap")?
+                .args(["-L", &config.labels.swap, "-U", &id.to_string()])
+                .arg(device),
+        )?;
+    }
+    let mut mounts = Mounts::default();
+    let target = Path::new(TARGET);
+    mounts.mount(&layout.root, target, Some("xfs"), MsFlags::empty(), None)?;
+    step(
+        "Install bootc image (see /run/puu-install/install.log)",
+        &mut log,
+    )?;
+    let bootc = commands
+        .get("bootc")
+        .context("missing resolved bootc executable")?;
+    let deployed = install_image(
+        &mut log,
+        bootc,
+        config,
+        &verified,
+        layout.swap_id,
+        |percent| deployment_progress(Some(percent)),
+    );
+    deployment_progress(None);
+    deployed?;
+    let deployment = resolve_deployment(&mut mounts, &mut log, bootc)?;
+    let home = deployment.join("var/home");
+    mounts.mount(&layout.home, &home, Some("ext4"), MsFlags::empty(), None)?;
+    step("Configure mounted deployment", &mut log)?;
+    let etc = deployment.join("etc");
+    configure_mounts(&etc, layout.esp_id, layout.home_id, layout.swap_id)?;
+    firstboot(deployment, config)?;
+    if let Some(cluster) = &config.k3s {
+        stage_k3s(deployment, cluster, token)?;
+    }
+    stage_homed(deployment, config, &options)?;
+    for seed in &config.seeds {
+        step(&format!("Pre-stage {}", seed.name), &mut log)?;
+        seed_store(&mut log, deployment, seed)?;
+    }
+    if options.secure_boot {
+        step("Sign EFI binaries and enroll Secure Boot keys", &mut log)?;
+        let esp = Path::new(ESP);
+        mounts.mount(
+            &layout.esp,
+            esp,
+            Some("vfat"),
+            MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some("fmask=0177,dmask=0077"),
+        )?;
+        crate::secure_boot::sign_and_enroll(&deployment.join("var/lib/sbctl"), esp)?;
+    }
+    step("Register EFI boot entry", &mut log)?;
+    firmware::register(&config.branding.name, &layout)?;
+    step("Flush and unmount target filesystems", &mut log)?;
+    sync();
+    mounts.cleanup()
+}
+
+fn install_image(
+    log: &mut Log,
+    bootc: &Path,
+    config: &Config,
+    image: &VerifiedImage<'_>,
+    swap: Option<uuid::Uuid>,
+    progress: impl FnMut(u64),
+) -> Result<()> {
+    let scratch_parent = Path::new(TARGET).join("var/tmp");
+    fs::create_dir_all(&scratch_parent)?;
+    let scratch = system::tempdir(&scratch_parent, "puu-bootc-")?;
+    let mut binds = Mounts::default();
+    binds.bind(scratch.as_path(), Path::new(VAR_TMP))?;
+    let storage_config = Path::new(RUN).join("bootc-storage.conf");
+    let graphroot = scratch.join("containers/storage");
+    let runroot = "/run/containers/storage";
+    fs::create_dir_all(&graphroot)?;
+    fs::create_dir_all(runroot)?;
+    system::write_text(
+        &storage_config,
+        &format!(
+            "[storage]\ndriver = \"overlay\"\ngraphroot = \"{}\"\nrunroot = \"{runroot}\"\n",
+            graphroot.display()
+        ),
+        0o644,
+    )?;
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .arg(BOOTC_CHILD)
+        .arg(bootc)
+        .args(["install", "to-filesystem"])
+        .env("CONTAINERS_STORAGE_CONF", storage_config)
+        .env("TMPDIR", VAR_TMP);
+    if let Some(source) = image.source.as_deref() {
+        command.args(["--source-imgref", source]);
+    }
+    command.args([
+        "--target-imgref",
+        image.target,
+        "--skip-fetch-check",
+        "--bootloader",
+        "systemd",
+        "--composefs-backend",
+        "--allow-missing-verity",
+        "--skip-finalize",
+    ]);
+    if let Some(swap) = swap {
+        command.args([
+            "--karg",
+            &format!("resume=UUID={swap}"),
+            "--karg",
+            "systemd.zram=0",
+        ]);
+    }
+    for arg in config
+        .kernel_args
+        .iter()
+        .chain(config.serial_console.get(std::env::consts::ARCH))
+    {
+        command.args(["--karg", arg]);
+    }
+    run_bootc_deploy(
+        log,
+        command.arg(TARGET),
+        Path::new(TARGET),
+        image.estimated_bytes,
+        progress,
+    )
+    .context("bootc install to-filesystem")?;
+    binds.cleanup()?;
+    fs::remove_dir_all(scratch.as_path()).context("remove bootc scratch directory")?;
+    Ok(())
+}
+
+fn run_bootc_deploy(
+    log: &mut Log,
+    command: &mut Command,
+    target: &Path,
+    estimated_bytes: Option<NonZeroU64>,
+    mut progress: impl FnMut(u64),
+) -> Result<()> {
+    let mut estimate = None;
+    if let Some(bytes) = estimated_bytes {
+        match target_free_bytes(target) {
+            Ok(free) => estimate = Some((free, bytes)),
+            Err(error) => log.line(&format!("Cannot estimate bootc progress: {error}"))?,
+        }
+    }
+    let mut heartbeat = Duration::ZERO;
+    let mut peak = 0;
+    log.run_monitored(command, |log, elapsed| {
+        if elapsed - heartbeat >= HEARTBEAT {
+            log.line(&format!(
+                "bootc install still running; deploying image ({}s elapsed)",
+                elapsed.as_secs()
+            ))?;
+            heartbeat = elapsed;
+        }
+        if let Some((before, total)) = estimate {
+            match target_free_bytes(target) {
+                Ok(free) => {
+                    let used = u128::from(before.saturating_sub(free));
+                    let percent = (used * 100 / u128::from(total.get())).min(98) as u64;
+                    peak = peak.max(percent);
+                    progress(peak);
+                }
+                Err(error) => {
+                    log.line(&format!("Cannot estimate bootc progress: {error}"))?;
+                    estimate = None;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn target_free_bytes(target: &Path) -> nix::Result<u64> {
+    let fs = statvfs(target)?;
+    Ok(fs.blocks_available().saturating_mul(fs.fragment_size()))
+}
+
+pub(crate) fn bootc_child(args: impl IntoIterator<Item = OsString>) -> Result<()> {
+    let mut args = args.into_iter();
+    let program = args.next().context("missing bootc binary")?;
+    ensure!(
+        Path::new(&program).is_absolute()
+            && Path::new(&program).file_name() == Some(OsStr::new("bootc")),
+        "invalid bootc binary"
+    );
+    unshare(CloneFlags::CLONE_NEWPID | CloneFlags::CLONE_NEWNS)
+        .context("create bootc PID and mount namespace")?;
+    system::make_mounts_private()?;
+    let mut command = Command::new(program);
+    command.args(args);
+    // SAFETY: this callback only sets the session and mounts /proc via libc before exec.
+    unsafe {
+        command.pre_exec(|| {
+            setsid()?;
+            mount(
+                Some(c"proc"),
+                c"/proc",
+                Some(c"proc"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                None::<&std::ffi::CStr>,
+            )?;
+            Ok(())
+        });
+    }
+    let status = command.status().context("start bootc as namespace PID 1")?;
+    ensure!(status.success(), "bootc failed ({status})");
+    Ok(())
+}
+
+fn resolve_deployment(mounts: &mut Mounts, log: &mut Log, bootc: &Path) -> Result<&'static Path> {
+    let target = Path::new(TARGET);
+    let parent = target.join("state/deploy");
+    let mut entries =
+        fs::read_dir(&parent).with_context(|| format!("read {}", parent.display()))?;
+    let entry = entries
+        .next()
+        .transpose()?
+        .context("no Composefs deployment")?;
+    ensure!(
+        entries.next().transpose()?.is_none(),
+        "expected one fresh Composefs deployment"
+    );
+    let name = entry.file_name();
+    let id = name.to_str().context("invalid Composefs deployment ID")?;
+    ensure!(
+        id.len() == 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && entry.file_type()?.is_dir(),
+        "invalid Composefs deployment {id}"
+    );
+    let state = entry.path();
+    ensure!(
+        state.join("etc").symlink_metadata()?.is_dir(),
+        "invalid Composefs /etc state"
+    );
+    ensure!(
+        state
+            .join(format!("{id}.origin"))
+            .symlink_metadata()?
+            .is_file(),
+        "invalid Composefs origin"
+    );
+    let var = state.join("var").canonicalize()?;
+    let shared = target.join("state/os/default/var").canonicalize()?;
+    ensure!(
+        var == shared && var.starts_with(target),
+        "unexpected Composefs /var state"
+    );
+    let root = Path::new(DEPLOYMENT);
+    fs::create_dir_all(root)?;
+    log.run(
+        Command::new(bootc)
+            .args(["internals", "cfs", "--repo"])
+            .arg(target.join("composefs"))
+            .args(["mount", "--fuse", "no", id])
+            .arg(root),
+    )?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+    ensure!(
+        mountinfo
+            .lines()
+            .any(|line| line.split_ascii_whitespace().nth(4) == Some(DEPLOYMENT)),
+        "bootc did not mount Composefs at {DEPLOYMENT}"
+    );
+    mounts.record(root);
+    for dir in ["etc", "var"] {
+        ensure!(
+            root.join(dir).symlink_metadata()?.is_dir(),
+            "image /{dir} is not a directory"
+        );
+    }
+    mounts.bind(&state.join("etc"), &root.join("etc"))?;
+    mounts.bind(&var, &root.join("var"))?;
+    Ok(root)
+}
+
+fn configure_mounts(
+    etc: &Path,
+    esp: uuid::Uuid,
+    home: uuid::Uuid,
+    swap: Option<uuid::Uuid>,
+) -> Result<()> {
+    let fstab = etc.join("fstab");
+    let existing = match fs::read_to_string(&fstab) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).context("read target fstab"),
+    };
+    system::write_file(&fstab, 0o644, |out| {
+        for line in existing.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next().is_some_and(|field| !field.starts_with('#'))
+                && (matches!(fields.next(), Some("/" | "/boot" | "/var/home"))
+                    || fields.next() == Some("swap"))
+            {
+                continue;
+            }
+            writeln!(out, "{line}")?;
+        }
+        writeln!(
+            out,
+            "PARTUUID={esp} /boot vfat fmask=0177,dmask=0077,noexec,nosuid,nodev 0 2"
+        )?;
+        writeln!(out, "UUID={home} /var/home ext4 defaults 0 2")?;
+        if let Some(swap) = swap {
+            writeln!(out, "UUID={swap} none swap defaults 0 0")?;
+        }
+        Ok(())
+    })?;
+    let zram = checked_path(
+        etc,
+        Path::new("systemd/zram-generator.conf.d/99-puu-install.conf"),
+    )?;
+    if swap.is_some() {
+        system::remove_file(&zram)
+    } else {
+        system::write_text(
+            &zram,
+            "[zram0]\nzram-size = ceil(ram / 1024 + (ram / 1024) ^ 0.5) * 1024\n",
+            0o644,
+        )
+    }
+}
+
+fn firstboot(deployment: &Path, config: &Config) -> Result<()> {
+    let identity = &config.identity;
+    let zone = Path::new("usr/share/zoneinfo").join(&identity.timezone);
+    ensure!(
+        deployment.join(&zone).is_file(),
+        "timezone {} not found in target image",
+        identity.timezone
+    );
+    let etc = deployment.join("etc");
+    system::write_text(
+        &etc.join("hostname"),
+        &format!("{}\n", identity.hostname),
+        0o644,
+    )?;
+    for (name, key, value) in [
+        ("locale.conf", "LANG", &identity.locale),
+        ("vconsole.conf", "KEYMAP", &identity.keymap),
+    ] {
+        if !value.is_empty() {
+            system::write_text(&etc.join(name), &format!("{key}={value}\n"), 0o644)?;
+        }
+    }
+    replace_link(&Path::new("..").join(zone), &etc.join("localtime"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Homed<'a> {
+    user_name: &'a str,
+    real_name: &'a str,
+    shell: &'a str,
+    member_of: &'a [String],
+    home_directory: String,
+    image_path: String,
+    storage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preferred_session_launcher: Option<&'a str>,
+    enforce_password_policy: bool,
+    secret: Secret<'a>,
+    privileged: Privileged<'a>,
+}
+
+#[derive(Serialize)]
+struct Secret<'a> {
+    password: [&'a str; 1],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Privileged<'a> {
+    hashed_password: [&'a str; 1],
+}
+
+fn stage_homed(deployment: &Path, config: &Config, options: &Options) -> Result<()> {
+    let name = &options.username;
+    let password = options.password.as_str();
+    let hash = Zeroizing::new(password::hash(password).context("hash homed password")?);
+    let record = Homed {
+        user_name: name,
+        real_name: name,
+        shell: options.shell,
+        member_of: &config.homed.groups,
+        home_directory: format!("/var/home/{name}"),
+        image_path: format!("/var/home/{name}.homedir"),
+        storage: "fscrypt",
+        preferred_session_launcher: config.homed.session_launcher.as_deref(),
+        enforce_password_policy: false,
+        secret: Secret {
+            password: [password],
+        },
+        privileged: Privileged {
+            hashed_password: [&hash],
+        },
+    };
+    let path = checked_path(
+        &deployment.join("var"),
+        config.homed.identity_path.strip_prefix("/var")?,
+    )?;
+    system::write_file(&path, 0o600, |file| {
+        Ok(serde_json::to_writer_pretty(file, &record)?)
+    })
+}
+
+fn stage_k3s(deployment: &Path, config: &K3s, token: &str) -> Result<()> {
+    if config.role == Role::Server && config.node_name.is_none() {
+        return Ok(());
+    }
+    let defaults = checked_path(
+        &deployment.join("usr"),
+        Path::new("lib/systemd/system/k3s.service.env"),
+    )?;
+    ensure!(
+        defaults.symlink_metadata()?.is_file(),
+        "expected regular k3s image defaults"
+    );
+    ensure!(
+        defaults.metadata()?.len() <= 1024 * 1024,
+        "k3s image defaults are too large"
+    );
+    let defaults = fs::read_to_string(defaults)?;
+    let etc = deployment.join("etc");
+    let cluster = checked_path(&etc, Path::new("rancher/k3s/cluster.env"))?;
+    let service = checked_path(&etc, Path::new("systemd/system/k3s.service.env"))?;
+    let dir = cluster.parent().context("k3s environment has no parent")?;
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    let current = match cluster.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && meta.len() <= 1024 * 1024,
+                "invalid existing k3s environment"
+            );
+            Some(Zeroizing::new(fs::read_to_string(&cluster)?))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("inspect existing k3s environment"),
+    };
+    system::write_file(&cluster, 0o600, |out| {
+        if config.role == Role::Server {
+            out.write_all(defaults.as_bytes())?;
+            if !defaults.is_empty() && !defaults.ends_with('\n') {
+                writeln!(out)?;
+            }
+        } else {
+            let path = defaults
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("PATH="))
+                .next_back()
+                .context("k3s image defaults require PATH")?;
+            ensure!(
+                !path.trim().is_empty() && !path.contains('\0'),
+                "invalid k3s PATH"
+            );
+            writeln!(out, "PATH={path}")?;
+            write_assignment(out, "K3S_EXEC", "agent")?;
+            write_assignment(
+                out,
+                "K3S_URL",
+                config
+                    .server_url
+                    .as_deref()
+                    .context("missing k3s server URL")?,
+            )?;
+            write_assignment(out, "K3S_TOKEN", token.trim_ascii())?;
+        }
+        if let Some(name) = &config.node_name {
+            write_assignment(out, "K3S_NODE_NAME", name)?;
+        }
+        Ok(())
+    })?;
+    if let Err(error) = replace_link(Path::new("/etc/rancher/k3s/cluster.env"), &service) {
+        let restore = match current {
+            Some(previous) => system::write_text(&cluster, &previous, 0o600),
+            None => system::remove_file(&cluster),
+        };
+        if let Err(restore) = restore {
+            return Err(error).context(format!("restore previous k3s environment: {restore:#}"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_assignment(out: &mut File, key: &str, value: &str) -> Result<()> {
+    ensure!(
+        !value.chars().any(char::is_control),
+        "invalid control character in {key}"
+    );
+    write!(out, "{key}=\"")?;
+    for part in value.split_inclusive(['\\', '"', '$', '`']) {
+        let tail = part.as_bytes().last();
+        if matches!(tail, Some(b'\\' | b'"' | b'$' | b'`')) {
+            let (literal, escape) = part.split_at(part.len() - 1);
+            write!(out, "{literal}\\{escape}")?;
+        } else {
+            out.write_all(part.as_bytes())?;
+        }
+    }
+    Ok(writeln!(out, "\"")?)
+}
+
+fn replace_link(source: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().context("symlink has no parent")?;
+    fs::create_dir_all(parent)?;
+    let temp = system::tempdir(parent, ".puu-")?;
+    let link = temp.join("link");
+    symlink(source, &link)?;
+    fs::rename(link, target).with_context(|| format!("replace {}", target.display()))?;
+    Ok(())
+}
+
+fn checked_path(base: &Path, relative: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let path = base.join(relative);
+    let mut current = base.to_owned();
+    let parent = relative.parent().context("missing target directory")?;
+    for component in parent.components() {
+        let Component::Normal(name) = component else {
+            anyhow::bail!("invalid deployment path {}", relative.display())
+        };
+        current.push(name);
+        match current.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_dir(),
+                "target {} is not a directory",
+                current.display()
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", current.display()));
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn seed_store(log: &mut Log, root: &Path, seed: &Seed) -> Result<()> {
+    if let Some(source) = &seed.live_store
+        && source.is_dir()
+    {
+        let target = checked_path(&root.join("var"), seed.target.strip_prefix("/var")?)?;
+        return copy_tree(source, &target);
+    }
+    if let Some(manifest) = &seed.manifest_path {
+        let manifest = checked_path(root, manifest.strip_prefix("/")?)?;
+        match fs::read_to_string(manifest) {
+            Ok(data)
+                if data
+                    .lines()
+                    .any(|line| !line.split('#').next().unwrap_or_default().trim().is_empty()) => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("read store seed manifest"),
+        }
+    }
+    let Some(helper) = &seed.sync_helper else {
+        return Ok(());
+    };
+    if !checked_path(root, helper.strip_prefix("/")?)?.is_file() {
+        return Ok(());
+    }
+    let mut mounts = Mounts::default();
+    mounts.mount(
+        Path::new("tmpfs"),
+        &root.join("tmp"),
+        Some("tmpfs"),
+        MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some("mode=1777"),
+    )?;
+    for name in ["/proc", "/sys", "/dev", "/run"] {
+        mounts.bind(Path::new(name), &root.join(name.trim_start_matches('/')))?;
+    }
+    let root = std::ffi::CString::new(root.as_os_str().as_encoded_bytes())?;
+    let mut command = Command::new(helper);
+    // SAFETY: the pre-exec callback uses only libc's setsid, chroot and chdir; paths are prepared in the parent.
+    unsafe {
+        command.pre_exec(move || {
+            setsid()?;
+            chroot(root.as_c_str())?;
+            chdir(c"/")?;
+            Ok(())
+        });
+    }
+    log.run(&mut command)?;
+    mounts.cleanup()
+}
+
+fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+    let mut hard_links = BTreeMap::new();
+    let mut directories = Vec::new();
+    for entry in WalkDir::new(source).follow_root_links(true) {
+        let entry = entry?;
+        let destination = target.join(entry.path().strip_prefix(source)?);
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            match fs::create_dir(&destination) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    ensure!(
+                        destination.symlink_metadata()?.is_dir(),
+                        "not a directory: {}",
+                        destination.display()
+                    );
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("create {}", destination.display()));
+                }
+            }
+            directories.push((destination, meta.permissions()));
+            continue;
+        }
+        system::remove_file(&destination)?;
+        if meta.is_symlink() {
+            symlink(fs::read_link(entry.path())?, destination)?;
+        } else if meta.is_file() {
+            if meta.nlink() > 1 {
+                match hard_links.entry((meta.dev(), meta.ino())) {
+                    std::collections::btree_map::Entry::Occupied(first) => {
+                        fs::hard_link(first.get(), destination)?;
+                        continue;
+                    }
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(destination.clone());
+                    }
+                }
+            }
+            fs::copy(entry.path(), destination)?;
+        } else {
+            anyhow::bail!("unsupported store entry {}", entry.path().display());
+        }
+    }
+    for (path, permissions) in directories.into_iter().rev() {
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
