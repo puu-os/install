@@ -161,7 +161,8 @@ pub(crate) fn run(
             MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
             Some("fmask=0177,dmask=0077"),
         )?;
-        crate::secure_boot::sign_and_enroll(&deployment.join("var/lib/sbctl"), esp)?;
+        let signed = crate::secure_boot::SignedEsp::sign(&deployment.join("var/lib/sbctl"), esp)?;
+        signed.enroll()?;
     }
     step("Register EFI boot entry", &mut log)?;
     firmware::register(&config.branding.name, &layout)?;

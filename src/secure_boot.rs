@@ -123,66 +123,81 @@ impl Key {
     }
 }
 
-pub(crate) fn sign_and_enroll(base: &Path, esp: &Path) -> Result<()> {
-    let (keys, owner) = load_keys(base)?;
-    let [pk, kek, db] = &keys;
-    let mut count = 0;
-    for entry in WalkDir::new(esp).sort_by_file_name() {
-        let entry = entry?;
-        let path = entry.path();
-        if !entry.file_type().is_file() {
-            continue;
+pub(crate) struct SignedEsp {
+    keys: [Key; 3],
+    owner: Uuid,
+}
+
+impl SignedEsp {
+    pub(crate) fn sign(base: &Path, esp: &Path) -> Result<Self> {
+        let (keys, owner) = load_keys(base)?;
+        let [_, _, db] = &keys;
+        let mut signed_any = false;
+        for entry in WalkDir::new(esp).sort_by_file_name() {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let is_efi = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("efi"));
+            let is_kernel = entry.file_name().as_encoded_bytes().starts_with(b"vmlinuz");
+            if !is_efi && !is_kernel {
+                continue;
+            }
+            sign_file(path, db)
+                .with_context(|| format!("sign EFI executable {}", path.display()))?;
+            signed_any = true;
         }
-        if !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("efi"))
-            && !entry.file_name().as_encoded_bytes().starts_with(b"vmlinuz")
-        {
-            continue;
+        ensure!(signed_any, "no EFI executables on the target ESP");
+        Ok(Self { keys, owner })
+    }
+
+    pub(crate) fn enroll(self) -> Result<()> {
+        let [pk, kek, db] = &self.keys;
+        let owner = self.owner;
+        let mut database = signature_list(db, owner)?;
+        if let Some(previous) = firmware::read("db", IMAGE_SECURITY_DB)? {
+            let mut rest = previous.as_slice();
+            while !rest.is_empty() {
+                let list_size =
+                    rest.get(16..20)
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .map(u32::from_le_bytes)
+                        .context("truncated EFI signature list")? as usize;
+                ensure!(
+                    list_size >= 28 && list_size <= rest.len(),
+                    "invalid EFI signature list size"
+                );
+                rest = &rest[list_size..];
+            }
+            database.extend(previous);
         }
-        sign_file(path, db).with_context(|| format!("sign EFI executable {}", path.display()))?;
-        count += 1;
-    }
-    ensure!(count > 0, "no EFI executables on the target ESP");
-    let mut database = signature_list(db, owner)?;
-    if let Some(previous) = firmware::read("db", IMAGE_SECURITY_DB)? {
-        let mut rest = previous.as_slice();
-        while !rest.is_empty() {
-            let length = rest
-                .get(16..20)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map(u32::from_le_bytes)
-                .context("truncated EFI signature list")? as usize;
-            ensure!(
-                length >= 28 && length <= rest.len(),
-                "invalid EFI signature list size"
-            );
-            rest = rest.get(length..).context("truncated EFI signature list")?;
+        // Prepare every authenticated payload before changing any firmware variable.
+        let updates = [
+            (
+                "db",
+                IMAGE_SECURITY_DB,
+                auth_payload("db", IMAGE_SECURITY_DB, &database, kek)?,
+            ),
+            (
+                "KEK",
+                firmware::GLOBAL,
+                auth_payload("KEK", firmware::GLOBAL, &signature_list(kek, owner)?, pk)?,
+            ),
+            (
+                "PK",
+                firmware::GLOBAL,
+                auth_payload("PK", firmware::GLOBAL, &signature_list(pk, owner)?, pk)?,
+            ),
+        ];
+        for (name, guid, contents) in updates {
+            firmware::write(name, guid, AUTH_ATTRIBUTES, &contents)
+                .with_context(|| format!("enroll Secure Boot {name}"))?;
         }
-        database.extend(previous);
+        Ok(())
     }
-    let updates = [
-        (
-            "db",
-            IMAGE_SECURITY_DB,
-            auth_payload("db", IMAGE_SECURITY_DB, &database, kek)?,
-        ),
-        (
-            "KEK",
-            firmware::GLOBAL,
-            auth_payload("KEK", firmware::GLOBAL, &signature_list(kek, owner)?, pk)?,
-        ),
-        (
-            "PK",
-            firmware::GLOBAL,
-            auth_payload("PK", firmware::GLOBAL, &signature_list(pk, owner)?, pk)?,
-        ),
-    ];
-    for (name, guid, contents) in updates {
-        firmware::write(name, guid, AUTH_ATTRIBUTES, &contents)
-            .with_context(|| format!("enroll Secure Boot {name}"))?;
-    }
-    Ok(())
 }
 
 fn load_keys(base: &Path) -> Result<([Key; 3], Uuid)> {
