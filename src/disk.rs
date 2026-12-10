@@ -8,7 +8,7 @@ use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use gpt::disk::LogicalBlockSize;
 use gpt::mbr::ProtectiveMBR;
 use gpt::partition::Partition;
@@ -177,32 +177,9 @@ pub(crate) fn swap_bytes() -> Result<u64> {
 
 impl Disk {
     pub(crate) fn partition(&self, config: &Config, swap: u64) -> Result<Layout> {
-        available(&self.path, &self.identity)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_EXCL | libc::O_NOFOLLOW)
-            .open(&self.path)
-            .with_context(|| format!("open {} exclusively", self.path.display()))?;
-        let meta = file.metadata()?;
-        ensure!(
-            meta.file_type().is_block_device() && identity(meta.rdev())? == self.identity,
-            "selected drive changed; select it again"
-        );
-        let mut bytes = 0;
-        let mut sector = 0;
-        // SAFETY: the open block descriptor and both correctly typed outputs live through ioctl.
-        unsafe {
-            block_bytes(file.as_raw_fd(), &mut bytes).context("get block device size")?;
-            block_sector(file.as_raw_fd(), &mut sector).context("get logical sector size")?;
-        }
-        let block_size = match sector {
-            512 => LogicalBlockSize::Lb512,
-            4096 => LogicalBlockSize::Lb4096,
-            _ => bail!("unsupported logical sector size {sector}"),
-        };
-        let sector = u64::try_from(sector)?;
-        ensure!(bytes == self.size, "selected drive size changed");
+        let device = PartitionDevice::open(self)?;
+        let bytes = self.size;
+        let sector = u64::from(device.block_size);
         let minimum = config
             .minimum_bytes()?
             .checked_add(swap)
@@ -211,7 +188,7 @@ impl Disk {
             bytes >= minimum,
             "drive is too small: {bytes} bytes, need {minimum}"
         );
-        let count = bytes / sector;
+        let count = device.sectors;
         let align = MIB / sector;
         let last = count
             .checked_sub((128_u64 * 128).div_ceil(sector) + 2)
@@ -316,36 +293,83 @@ impl Disk {
             home_id,
             swap_id,
         };
-        let mut gpt = gpt::GptConfig::new()
-            .writable(true)
-            .logical_block_size(block_size)
-            .create_from_device(file.try_clone()?, Some(crypto::uuid()?))?;
-        for part in partitions.values() {
-            wipe_signatures(&file, sector, part)?;
-        }
-        gpt.update_partitions(partitions)?;
-        let mbr_sectors = u32::try_from(count - 1).unwrap_or(u32::MAX);
-        ProtectiveMBR::with_lb_size(mbr_sectors).overwrite_lba0(&mut &file)?;
-        gpt.write()?;
-        file.sync_all()?;
-        // SAFETY: this ioctl takes no pointer; the block descriptor is still exclusive.
-        unsafe { reread_partitions(file.as_raw_fd()) }.context("reread the new partition table")?;
-        drop(file);
+        device.write_table(partitions)?;
         layout.wait_for_devices()?;
         Ok(layout)
     }
 }
 
-fn wipe_signatures(file: &File, sector: u64, part: &Partition) -> Result<()> {
-    let start = part.first_lba * sector;
-    let length = (part.last_lba - part.first_lba + 1) * sector;
-    let count = length.min(MIB);
-    let zeros = vec![0; usize::try_from(count)?];
-    file.write_all_at(&zeros, start)?;
-    if length > count {
-        file.write_all_at(&zeros, start + length - count)?;
+struct PartitionDevice {
+    file: File,
+    block_size: LogicalBlockSize,
+    sectors: u64,
+}
+
+impl PartitionDevice {
+    fn open(disk: &Disk) -> Result<Self> {
+        available(&disk.path, &disk.identity)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_EXCL | libc::O_NOFOLLOW)
+            .open(&disk.path)
+            .with_context(|| format!("open {} exclusively", disk.path.display()))?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.file_type().is_block_device() && identity(meta.rdev())? == disk.identity,
+            "selected drive changed; select it again"
+        );
+        let fd = file.as_raw_fd();
+        let mut disk_bytes = 0;
+        let mut sector_bytes = 0;
+        // SAFETY: the open block descriptor and both correctly typed outputs live through ioctl.
+        unsafe {
+            block_bytes(fd, &mut disk_bytes).context("get block device size")?;
+            block_sector(fd, &mut sector_bytes).context("get logical sector size")?;
+        }
+        ensure!(disk_bytes == disk.size, "selected drive size changed");
+        let block_size = LogicalBlockSize::try_from(u64::try_from(sector_bytes)?)
+            .with_context(|| format!("unsupported logical sector size {sector_bytes}"))?;
+        let sectors = disk_bytes / u64::from(block_size);
+        Ok(Self {
+            file,
+            block_size,
+            sectors,
+        })
     }
-    Ok(())
+
+    fn write_table(self, partitions: BTreeMap<u32, Partition>) -> Result<()> {
+        let mut gpt = gpt::GptConfig::new()
+            .writable(true)
+            .logical_block_size(self.block_size)
+            .create_from_device(self.file.try_clone()?, Some(crypto::uuid()?))?;
+        for part in partitions.values() {
+            self.clear_partition_edges(part)?;
+        }
+        gpt.update_partitions(partitions)?;
+        let mbr_sectors = u32::try_from(self.sectors - 1).unwrap_or(u32::MAX);
+        ProtectiveMBR::with_lb_size(mbr_sectors).overwrite_lba0(&mut &self.file)?;
+        gpt.write()?;
+        self.file.sync_all()?;
+        // SAFETY: this ioctl takes no pointer; the block descriptor is still exclusive.
+        unsafe { reread_partitions(self.file.as_raw_fd()) }
+            .context("reread the new partition table")?;
+        Ok(())
+    }
+
+    fn clear_partition_edges(&self, part: &Partition) -> Result<()> {
+        let sector = u64::from(self.block_size);
+        let start = part.first_lba * sector;
+        let length = (part.last_lba - part.first_lba + 1) * sector;
+        let edge_bytes = length.min(MIB);
+        let zeros = vec![0; usize::try_from(edge_bytes)?];
+        self.file.write_all_at(&zeros, start)?;
+        if length > edge_bytes {
+            self.file
+                .write_all_at(&zeros, start + length - edge_bytes)?;
+        }
+        Ok(())
+    }
 }
 
 impl Layout {
