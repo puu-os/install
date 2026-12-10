@@ -55,8 +55,10 @@ Run as root on the live system with `bootc`, `bootctl`, `mkfs.fat`, `mkfs.xfs`,
 `mke2fs`, and (for hibernation) `mkswap` installed. Discovery by filesystem
 label uses udev metadata. On systems without udev, pass `--source-image` or
 place `image.tar` in the configured source mount directory. Secure Boot
-enrollment requires firmware Setup Mode. The installer erases the selected
-drive after confirmation. Installation logs are written to
+enrollment requires firmware Setup Mode. The full-screen installer needs a
+terminal at least 64 columns wide and 20 rows tall. The installer writes to the
+target disk only after you confirm the review screen and preflight checks pass.
+Scroll the live log with Page Up and Page Down. The full log is saved to
 `/run/puu-install/install.log`.
 
 ## Development

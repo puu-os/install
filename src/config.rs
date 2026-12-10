@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, de::Error};
 pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const GIB: u64 = 1024 * MIB;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Config {
     pub(crate) branding: Branding,
@@ -27,7 +27,7 @@ pub(crate) struct Config {
     pub(crate) serial_console: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Branding {
     pub(crate) name: String,
@@ -41,7 +41,7 @@ impl Default for Branding {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Partitions {
     #[serde(deserialize_with = "size")]
@@ -62,7 +62,7 @@ impl Default for Partitions {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Labels {
     pub(crate) root: String,
@@ -80,7 +80,7 @@ impl Default for Labels {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Image {
     pub(crate) target_img_ref: Option<String>,
@@ -100,7 +100,7 @@ impl Default for Image {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Identity {
     pub(crate) keymap: String,
@@ -120,7 +120,7 @@ impl Default for Identity {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Seed {
     pub(crate) name: String,
@@ -138,7 +138,7 @@ pub(crate) enum Role {
     Agent,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct K3s {
     pub(crate) role: Role,
@@ -146,7 +146,7 @@ pub(crate) struct K3s {
     pub(crate) node_name: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Homed {
     pub(crate) groups: Vec<String>,

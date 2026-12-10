@@ -86,7 +86,7 @@ fn run(args: Args) -> Result<()> {
     let mut source_mounts = system::Mounts::default();
     let source =
         image::ImageSource::discover(&config.image, args.source_image, &mut source_mounts)?;
-    ui::run(config, &source, &token, &mut source_mounts)
+    ui::run(config, &source, token, &mut source_mounts)
 }
 
 fn dispatch() -> Result<()> {

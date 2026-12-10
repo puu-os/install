@@ -158,10 +158,18 @@ impl Log {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .mode(0o600)
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(format!("{RUN}/install.log"))?;
         Ok(Self(file))
+    }
+
+    pub(crate) fn follow(&self) -> Result<(File, u64)> {
+        let reader = self.0.try_clone()?;
+        // The handles share a cursor; get the starting offset without seeking.
+        let offset = self.0.metadata()?.len();
+        Ok((reader, offset))
     }
 
     pub(crate) fn line(&mut self, message: &str) -> Result<()> {

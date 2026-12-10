@@ -28,19 +28,37 @@ ioctl_read_bad!(
 ioctl_read_bad!(block_sector, 0x1268, libc::c_int);
 ioctl_none_bad!(reread_partitions, 0x125f);
 
+#[derive(Clone)]
 pub(crate) struct Disk {
     pub(crate) path: PathBuf,
     pub(crate) size: u64,
     pub(crate) model: String,
+    pub(crate) transport: Option<String>,
     pub(crate) unavailable: Option<String>,
     identity: Identity,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Identity {
     rdev: u64,
     sysfs: PathBuf,
     sequence: u64,
+}
+
+impl Identity {
+    fn transport(&self, name: &str) -> Option<String> {
+        let device = self.rdev as libc::dev_t;
+        let major = nix::sys::stat::major(device);
+        let minor = nix::sys::stat::minor(device);
+        let udev_path = Path::new("/run/udev/data").join(format!("b{major}:{minor}"));
+        let properties = fs::read_to_string(udev_path).ok();
+        properties
+            .as_deref()
+            .and_then(|data| data.lines().find_map(|line| line.strip_prefix("E:ID_BUS=")))
+            .filter(|bus| !bus.is_empty())
+            .map(str::to_ascii_uppercase)
+            .or_else(|| name.starts_with("nvme").then(|| "NVME".to_owned()))
+    }
 }
 
 pub(crate) struct Layout {
@@ -90,6 +108,7 @@ pub(crate) fn list() -> Result<Vec<Disk>> {
             path,
             size,
             model,
+            transport: identity.transport(name),
             unavailable,
             identity,
         });

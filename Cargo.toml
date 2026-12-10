@@ -17,11 +17,10 @@ blockdev = "0.6.2"
 clap = { version = "4.6", features = ["derive", "env"] }
 cms = "0.2"
 der = { version = "0.7", features = ["std"] }
-dialoguer = { version = "0.12", default-features = false, features = ["fuzzy-select", "password"] }
+cursive = { version = "0.21", default-features = false, features = ["ansi", "crossterm-backend"] }
 digest = "0.10"
 gpt = "4.1"
 hex = "0.4"
-indicatif = { version = "0.18", default-features = false }
 nix = { version = "0.32", features = ["fs", "ioctl", "mount", "process", "reboot", "sched", "signal", "user"] }
 object = { version = "0.39", default-features = false, features = ["pe", "read_core", "std", "unaligned"] }
 openssl = { version = "0.10", features = ["vendored"] }
@@ -30,8 +29,11 @@ scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_norway = "0.9"
+signal-hook = "0.3"
 spki = "0.7"
 tar = { version = "0.4", default-features = false }
+unicode-segmentation = "1"
+unicode-width = "0.2"
 uuid = "1"
 walkdir = "2.5"
 which = "8.0"

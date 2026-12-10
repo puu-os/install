@@ -45,20 +45,119 @@ pub(crate) struct Options {
     pub(crate) password: Zeroizing<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Dependencies,
+    SetupMode,
+    VerifyImage,
+    Partition,
+    FormatEfi,
+    FormatRoot,
+    FormatSwap,
+    FormatHome,
+    Mount,
+    Deploy,
+    MountHome,
+    ConfigureMounts,
+    Firstboot,
+    K3s,
+    Homed,
+    Seed,
+    Sign,
+    Enroll,
+    Nvram,
+    Cleanup,
+}
+
+impl Step {
+    pub(crate) const ALL: [Self; 20] = [
+        Self::Dependencies,
+        Self::SetupMode,
+        Self::VerifyImage,
+        Self::Partition,
+        Self::FormatEfi,
+        Self::FormatRoot,
+        Self::FormatSwap,
+        Self::FormatHome,
+        Self::Mount,
+        Self::Deploy,
+        Self::MountHome,
+        Self::ConfigureMounts,
+        Self::Firstboot,
+        Self::K3s,
+        Self::Homed,
+        Self::Seed,
+        Self::Sign,
+        Self::Enroll,
+        Self::Nvram,
+        Self::Cleanup,
+    ];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Dependencies => "Verify dependencies",
+            Self::SetupMode => "Verify Secure Boot setup",
+            Self::VerifyImage => "Verify image integrity",
+            Self::Partition => "Partition drive",
+            Self::FormatEfi => "Format EFI system partition",
+            Self::FormatRoot => "Format root filesystem",
+            Self::FormatSwap => "Format swap partition",
+            Self::FormatHome => "Format home filesystem",
+            Self::Mount => "Mount target filesystems",
+            Self::Deploy => "Install bootc image",
+            Self::MountHome => "Mount home filesystem",
+            Self::ConfigureMounts => "Configure persistent mounts",
+            Self::Firstboot => "Configure firstboot identity",
+            Self::K3s => "Configure k3s cluster",
+            Self::Homed => "Stage homed user identity",
+            Self::Seed => "Pre-stage stores",
+            Self::Sign => "Sign EFI binaries",
+            Self::Enroll => "Enroll Secure Boot keys",
+            Self::Nvram => "Manage NVRAM boot entry",
+            Self::Cleanup => "Unmount target filesystems",
+        }
+    }
+
+    pub(crate) fn enabled(self, config: &Config, options: &Options) -> bool {
+        match self {
+            Self::SetupMode | Self::Sign | Self::Enroll => options.secure_boot,
+            Self::FormatSwap => options.swap != 0,
+            Self::K3s => config.k3s.is_some(),
+            Self::Seed => !config.seeds.is_empty(),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn weight(self) -> u64 {
+        match self {
+            Self::Deploy => 30,
+            Self::Seed => 15,
+            _ => 1,
+        }
+    }
+
+    fn start(self, log: &mut Log, observer: &mut impl Observer) -> Result<()> {
+        observer.started(self);
+        log.line(self.title())
+    }
+}
+
+pub(crate) trait Observer {
+    fn started(&mut self, step: Step);
+    fn progress(&mut self, percent: u64);
+    // The UI must acknowledge this before the first destructive operation.
+    fn commit(&mut self) -> Result<()>;
+}
+
 pub(crate) fn run(
     config: &Config,
     image: &ImageSource,
     token: &str,
     options: Options,
-    mut progress: impl FnMut(&str) -> Result<()>,
-    mut deployment_progress: impl FnMut(Option<u64>),
+    mut log: Log,
+    mut observer: impl Observer,
 ) -> Result<()> {
-    let mut log = Log::open()?;
-    let mut step = |name: &str, log: &mut Log| -> Result<()> {
-        log.line(name)?;
-        progress(name)
-    };
-    step("Verify dependencies and image", &mut log)?;
+    Step::Dependencies.start(&mut log, &mut observer)?;
     let mut commands = BTreeMap::new();
     for program in ["bootc", "bootctl", "mkfs.fat", "mkfs.xfs", "mke2fs"]
         .into_iter()
@@ -73,27 +172,40 @@ pub(crate) fn run(
             .with_context(|| format!("missing resolved program {name}"))
     };
     if options.secure_boot {
+        Step::SetupMode.start(&mut log, &mut observer)?;
         ensure!(
             firmware::setup_mode()? == Some(true),
             "firmware is not in Secure Boot Setup Mode"
         );
     }
+    Step::VerifyImage.start(&mut log, &mut observer)?;
     let verified = image.verify(&config.image)?;
     let esp_volume_id = hex::encode(crypto::random::<4>()?);
     let root_uuid = format!("uuid={}", crypto::uuid()?);
-    step("Partition drive", &mut log)?;
+    observer.commit()?;
+    Step::Partition.start(&mut log, &mut observer)?;
     let layout = options.disk.partition(config, options.swap)?;
-    step("Format target filesystems", &mut log)?;
+    Step::FormatEfi.start(&mut log, &mut observer)?;
     log.run(
         command("mkfs.fat")?
             .args(["-F32", "-n", "EFI", "-i", &esp_volume_id])
             .arg(&layout.esp),
     )?;
+    Step::FormatRoot.start(&mut log, &mut observer)?;
     log.run(
         command("mkfs.xfs")?
             .args(["-f", "-L", &config.labels.root, "-m", &root_uuid])
             .arg(&layout.root),
     )?;
+    if let Some((device, id)) = layout.swap.as_ref().zip(layout.swap_id) {
+        Step::FormatSwap.start(&mut log, &mut observer)?;
+        log.run(
+            command("mkswap")?
+                .args(["-L", &config.labels.swap, "-U", &id.to_string()])
+                .arg(device),
+        )?;
+    }
+    Step::FormatHome.start(&mut log, &mut observer)?;
     log.run(
         command("mke2fs")?
             .args([
@@ -109,50 +221,49 @@ pub(crate) fn run(
             ])
             .arg(&layout.home),
     )?;
-    if let Some((device, id)) = layout.swap.as_ref().zip(layout.swap_id) {
-        log.run(
-            command("mkswap")?
-                .args(["-L", &config.labels.swap, "-U", &id.to_string()])
-                .arg(device),
-        )?;
-    }
+    Step::Mount.start(&mut log, &mut observer)?;
     let mut mounts = Mounts::default();
     let target = Path::new(TARGET);
     mounts.mount(&layout.root, target, Some("xfs"), MsFlags::empty(), None)?;
-    step(
-        "Install bootc image (see /run/puu-install/install.log)",
-        &mut log,
-    )?;
+    Step::Deploy.start(&mut log, &mut observer)?;
     let bootc = commands
         .get("bootc")
         .context("missing resolved bootc executable")?;
-    let deployed = install_image(
+    install_image(
         &mut log,
         bootc,
         config,
         &verified,
         layout.swap_id,
-        |percent| deployment_progress(Some(percent)),
-    );
-    deployment_progress(None);
-    deployed?;
+        |percent| observer.progress(percent),
+    )?;
+    Step::MountHome.start(&mut log, &mut observer)?;
     let deployment = resolve_deployment(&mut mounts, &mut log, bootc)?;
     let home = deployment.join("var/home");
     mounts.mount(&layout.home, &home, Some("ext4"), MsFlags::empty(), None)?;
-    step("Configure mounted deployment", &mut log)?;
+    Step::ConfigureMounts.start(&mut log, &mut observer)?;
     let etc = deployment.join("etc");
     configure_mounts(&etc, layout.esp_id, layout.home_id, layout.swap_id)?;
+    Step::Firstboot.start(&mut log, &mut observer)?;
     firstboot(deployment, config)?;
     if let Some(cluster) = &config.k3s {
+        Step::K3s.start(&mut log, &mut observer)?;
         stage_k3s(deployment, cluster, token)?;
     }
+    Step::Homed.start(&mut log, &mut observer)?;
     stage_homed(deployment, config, &options)?;
-    for seed in &config.seeds {
-        step(&format!("Pre-stage {}", seed.name), &mut log)?;
-        seed_store(&mut log, deployment, seed)?;
+    let seeds = &config.seeds;
+    if !seeds.is_empty() {
+        Step::Seed.start(&mut log, &mut observer)?;
+        for (index, seed) in seeds.iter().enumerate() {
+            log.line(&format!("Pre-stage {}", seed.name))?;
+            seed_store(&mut log, deployment, seed)?;
+            let completed = index + 1;
+            observer.progress((completed * 100 / seeds.len()) as u64);
+        }
     }
     if options.secure_boot {
-        step("Sign EFI binaries and enroll Secure Boot keys", &mut log)?;
+        Step::Sign.start(&mut log, &mut observer)?;
         let esp = Path::new(ESP);
         mounts.mount(
             &layout.esp,
@@ -162,11 +273,12 @@ pub(crate) fn run(
             Some("fmask=0177,dmask=0077"),
         )?;
         let signed = crate::secure_boot::SignedEsp::sign(&deployment.join("var/lib/sbctl"), esp)?;
+        Step::Enroll.start(&mut log, &mut observer)?;
         signed.enroll()?;
     }
-    step("Register EFI boot entry", &mut log)?;
+    Step::Nvram.start(&mut log, &mut observer)?;
     firmware::register(&config.branding.name, &layout)?;
-    step("Flush and unmount target filesystems", &mut log)?;
+    Step::Cleanup.start(&mut log, &mut observer)?;
     sync();
     mounts.cleanup()
 }

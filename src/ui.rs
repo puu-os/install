@@ -1,424 +1,494 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) Opinsys Oy 2026
 
-use std::fs;
-use std::io::{self, Write};
-use std::process::Command;
+mod installation;
+mod pages;
+mod widgets;
 
-use anyhow::{Context, Result};
-use dialoguer::{Confirm, FuzzySelect, Input, MultiSelect, Password, Select};
-use indicatif::{ProgressBar, ProgressStyle};
+use std::io::{self, IsTerminal};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use cursive::event::{Event, Key};
+use cursive::theme::{BaseColor, Color, PaletteColor, Theme};
+use cursive::{Cursive, CursiveRunner};
 use nix::sys::reboot::{RebootMode, reboot};
-use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 use nix::unistd::sync;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::{SigId, low_level::unregister};
 use zeroize::Zeroizing;
 
-use crate::config::{Config, GIB, MIB, validate_hostname, validate_username};
+use crate::config::Config;
 use crate::disk::{self, Disk};
 use crate::image::ImageSource;
-use crate::install::{self, Options};
 use crate::{firmware, system::Mounts};
+use installation::Installation;
+use pages::{IdentityDraft, Zones};
 
-const LOCALES: [(&str, &str); 10] = [
-    ("English (US)", "en_US.UTF-8"),
-    ("English (UK)", "en_GB.UTF-8"),
-    ("Finnish", "fi_FI.UTF-8"),
-    ("Swedish", "sv_SE.UTF-8"),
-    ("Norwegian", "nb_NO.UTF-8"),
-    ("Danish", "da_DK.UTF-8"),
-    ("German", "de_DE.UTF-8"),
-    ("French", "fr_FR.UTF-8"),
-    ("Italian", "it_IT.UTF-8"),
-    ("Spanish", "es_ES.UTF-8"),
-];
+const REBOOT_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Welcome,
+    Target,
+    Identity,
+    Timezone,
+    Options,
+    Review,
+    Install,
+    Reboot,
+}
 
 #[derive(Clone, Copy)]
 enum Action {
-    Install,
-    Shell,
+    Start,
+    Recovery,
+    RequestReboot,
     Reboot,
     Firmware,
     Back,
+    Interrupt,
+    Refresh,
+    ChooseDisk(usize),
+    Confirm,
+    Identity,
+    Zone,
+    Toggle(BootOption),
+    Review,
+    Install,
+    InstallDone,
+    Scroll(bool),
+    StopCountdown,
+}
+
+impl Action {
+    fn post(self, root: &mut Cursive) {
+        if let Some(queue) = root.user_data::<Vec<Action>>() {
+            queue.push(self);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BootOption {
+    SecureBoot,
+    Hibernate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Modal {
+    Erase,
+    Reboot,
+    Firmware,
+    Cancel,
+    Failure,
+}
+
+#[derive(PartialEq, Eq)]
+enum Exit {
+    Quit,
+    Recovery,
+    Reboot,
+    Firmware,
+}
+
+#[derive(Default)]
+struct DiskScan {
+    worker: Option<JoinHandle<Result<Vec<Disk>>>>,
+    disks: Vec<Disk>,
+    error: Option<String>,
+}
+
+impl DiskScan {
+    fn refresh(&mut self) {
+        if self.worker.is_none() {
+            self.disks.clear();
+            self.error = None;
+            match thread::Builder::new()
+                .name("disk-scan".into())
+                .spawn(disk::list)
+            {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+    }
+
+    fn update(&mut self) -> bool {
+        if let Some(worker) = self.worker.take_if(|worker| worker.is_finished()) {
+            match worker.join() {
+                Ok(Ok(disks)) => self.disks = disks,
+                Ok(Err(error)) => self.error = Some(format!("{error:#}")),
+                Err(_) => self.error = Some("disk scan worker failed".into()),
+            }
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for DiskScan {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("puu-install: disk scan worker failed");
+        }
+    }
+}
+
+struct BootOptions {
+    firmware: Result<Option<bool>>,
+    swap: Result<(u64, u64)>,
+    enroll: bool,
+    hibernate: bool,
+    focus: usize,
+}
+
+impl BootOptions {
+    fn new(minimum: u64) -> Self {
+        let firmware = firmware::setup_mode();
+        let enroll = matches!(firmware, Ok(Some(true)));
+        let swap = disk::swap_bytes().and_then(|bytes| {
+            let required = minimum
+                .checked_add(bytes)
+                .context("partition sizes overflow")?;
+            Ok((bytes, required))
+        });
+        Self {
+            firmware,
+            swap,
+            enroll,
+            hibernate: false,
+            focus: 0,
+        }
+    }
+
+    fn setup_mode(&self) -> bool {
+        matches!(self.firmware, Ok(Some(true)))
+    }
+
+    fn fits(&self, capacity: u64) -> bool {
+        self.swap
+            .as_ref()
+            .is_ok_and(|(_, required)| capacity >= *required)
+    }
+}
+
+struct Wizard<'a> {
+    config: Config,
+    image: &'a ImageSource,
+    token: Zeroizing<String>,
+    page: Page,
+    modal: Option<Modal>,
+    scan: DiskScan,
+    minimum: u64,
+    target: Option<usize>,
+    identity: IdentityDraft,
+    zones: Zones,
+    options: BootOptions,
+    installation: Option<Installation>,
+    installed_drive: Option<String>,
+    reboot_at: Option<Instant>,
 }
 
 pub(crate) fn run(
-    mut config: Config,
+    config: Config,
     image: &ImageSource,
-    token: &str,
+    token: Zeroizing<String>,
     mounts: &mut Mounts,
 ) -> Result<()> {
-    let version = image
-        .version
-        .as_deref()
-        .map(terminal_text)
-        .unwrap_or_default();
-    println!(
-        "{} {version}\nImage: {}",
-        config.branding.name, image.target
-    );
+    let mut wizard = Wizard::new(config, image, token)?;
     loop {
-        let choice = choose(
-            "Welcome",
-            &[
-                ("Install system", Action::Install),
-                ("Open recovery shell", Action::Shell),
-                ("Reboot machine", Action::Reboot),
-                ("Quit", Action::Back),
-            ],
-        )?;
-        match choice {
-            Action::Shell => recovery_shell()?,
-            Action::Reboot if confirm("Reboot without installing?")? => {
-                return restart(mounts, false);
-            }
-            Action::Install => match wizard(&mut config)? {
-                Review::Back => (),
-                Review::Firmware => return restart(mounts, true),
-                Review::Install(options) => {
-                    println!("Installing. Do not remove the media or turn off the machine.");
-                    let result = install_committed(&config, image, token, options);
-                    if let Err(error) = result {
-                        eprintln!(
-                            "Installation failed: {error:#}\nLog: /run/puu-install/install.log"
-                        );
-                        if confirm("Open a recovery shell?")? {
-                            recovery_shell()?;
-                        }
-                        return Err(error);
-                    }
-                    println!(
-                        "Installation complete. Remove the installation media when rebooting."
-                    );
-                    if confirm("Reboot into the installed system?")? {
-                        return restart(mounts, false);
-                    }
+        let exit = wizard.interact()?;
+        match exit {
+            Exit::Recovery => {
+                let shell = if std::path::Path::new("/bin/bash").is_file() {
+                    "/bin/bash"
+                } else {
+                    "/bin/sh"
+                };
+                let status = Command::new(shell)
+                    .status()
+                    .context("start recovery shell")?;
+                if !status.success() {
+                    eprintln!("Recovery shell exited with {status}");
+                }
+                if wizard.installed_drive.is_some() {
                     return mounts.cleanup();
                 }
-            },
-            Action::Back => return mounts.cleanup(),
-            Action::Firmware | Action::Reboot => (),
-        }
-    }
-}
-
-enum Review {
-    Install(Options),
-    Firmware,
-    Back,
-}
-
-fn wizard(config: &mut Config) -> Result<Review> {
-    let Some(disk) = select_disk(config.minimum_bytes()?)? else {
-        return Ok(Review::Back);
-    };
-    let hostname: String = Input::new()
-        .with_prompt("Hostname")
-        .default(config.identity.hostname.clone())
-        .validate_with(|value: &String| validate_hostname(value.trim()))
-        .interact_text()?;
-    let username: String = Input::new()
-        .with_prompt("User name")
-        .validate_with(|value: &String| validate_username(value.trim()))
-        .interact_text()?;
-    let Some(locale) = select_locale(&config.identity.locale)? else {
-        return Ok(Review::Back);
-    };
-    let shell = match Select::new()
-        .with_prompt("Login shell")
-        .items(["Bash", "Zsh"])
-        .default(0)
-        .interact_opt()?
-    {
-        Some(0) => "/bin/bash",
-        Some(1) => "/bin/zsh",
-        _ => return Ok(Review::Back),
-    };
-    let Some(timezone) = select_timezone(&config.identity.timezone)? else {
-        return Ok(Review::Back);
-    };
-    let setup_mode = match firmware::setup_mode() {
-        Ok(value) => value == Some(true),
-        Err(error) => {
-            eprintln!("Secure Boot setup status unavailable: {error:#}");
-            false
-        }
-    };
-    let hibernate = disk::swap_bytes().and_then(|bytes| {
-        let required = config
-            .minimum_bytes()?
-            .checked_add(bytes)
-            .context("partition sizes overflow")?;
-        Ok((bytes, required))
-    });
-    let mut flags = Vec::new();
-    if setup_mode {
-        flags.push(("Enroll Secure Boot keys", true));
-    } else {
-        println!("Secure Boot enrollment requires firmware Setup Mode.");
-    }
-    match hibernate {
-        Ok((_, required)) if disk.size >= required => flags.push(("Enable hibernation", false)),
-        Ok((_, required)) => println!("Hibernation requires {} of disk space.", size(required)),
-        Err(ref error) => eprintln!("Hibernation unavailable: {error:#}"),
-    }
-    let mut actions = vec![("Configure installation", Action::Install)];
-    if !setup_mode {
-        actions.push(("Reboot to firmware settings", Action::Firmware));
-    }
-    actions.push(("Back", Action::Back));
-    loop {
-        match choose("System options", &actions)? {
-            Action::Install => break,
-            Action::Firmware if confirm("Reboot into the firmware setup menu?")? => {
-                return Ok(Review::Firmware);
             }
-            Action::Firmware => (),
-            _ => return Ok(Review::Back),
+            Exit::Quit => return mounts.cleanup(),
+            Exit::Reboot | Exit::Firmware => {
+                mounts.cleanup()?;
+                if exit == Exit::Firmware {
+                    firmware::reboot_to_setup()?;
+                }
+                sync();
+                return reboot(RebootMode::RB_AUTOBOOT)
+                    .map(|never| match never {})
+                    .context("reboot");
+            }
         }
     }
-    let mut secure_boot = false;
-    let mut swap = 0;
-    if !flags.is_empty() {
-        let labels: Vec<_> = flags.iter().map(|(label, _)| label).collect();
-        let Some(selected) = MultiSelect::new()
-            .with_prompt("Options (Space to toggle)")
-            .items(&labels)
-            .interact_opt()?
-        else {
-            return Ok(Review::Back);
+}
+
+impl<'a> Wizard<'a> {
+    fn new(config: Config, image: &'a ImageSource, token: Zeroizing<String>) -> Result<Self> {
+        let minimum = config.minimum_bytes()?;
+        let identity = IdentityDraft::new(&config);
+        let zones = Zones::new(&config.identity.timezone)?;
+        Ok(Self {
+            config,
+            image,
+            token,
+            page: Page::Welcome,
+            modal: None,
+            scan: DiskScan::default(),
+            minimum,
+            target: None,
+            identity,
+            zones,
+            options: BootOptions::new(minimum),
+            installation: None,
+            installed_drive: None,
+            reboot_at: None,
+        })
+    }
+
+    fn interact(&mut self) -> Result<Exit> {
+        ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "the installer needs an interactive terminal"
+        );
+        let signals = Signals::register()?;
+        let mut root = Cursive::new();
+        let mut theme = Theme {
+            shadow: false,
+            ..Theme::default()
         };
-        for (index, (_, enroll)) in flags.iter().enumerate() {
-            if selected.contains(&index) {
-                if *enroll {
-                    secure_boot = true;
-                } else if let Ok((bytes, _)) = hibernate {
-                    swap = bytes;
+        theme.palette[PaletteColor::Background] = Color::Dark(BaseColor::Black);
+        theme.palette[PaletteColor::View] = Color::Dark(BaseColor::Black);
+        theme.palette[PaletteColor::Primary] = Color::TerminalDefault;
+        theme.palette[PaletteColor::TitlePrimary] = widgets::ACCENT;
+        theme.palette[PaletteColor::Highlight] = Color::Dark(BaseColor::Cyan);
+        root.set_theme(theme);
+        root.set_user_data(Vec::<Action>::new());
+        root.set_fps(10);
+        for event in [Event::CtrlChar('c'), Event::Exit] {
+            root.clear_global_callbacks(event.clone());
+            root.add_global_callback(event, |root| Action::Interrupt.post(root));
+        }
+        root.add_global_callback(Key::Esc, |root| Action::Back.post(root));
+        root.add_global_callback(Event::CtrlChar('r'), |root| Action::Refresh.post(root));
+        self.render(&mut root);
+        let backend =
+            cursive::backends::crossterm::Backend::init().context("open full-screen terminal")?;
+        let mut runner = CursiveRunner::new(root, backend);
+        loop {
+            runner.step();
+            let actions = runner
+                .user_data::<Vec<Action>>()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            if signals.raised.load(Ordering::Relaxed) && !self.installation_running() {
+                return Ok(Exit::Quit);
+            }
+            for action in actions {
+                let size = runner.screen_size();
+                if (size.x < widgets::MIN_SIZE.x || size.y < widgets::MIN_SIZE.y)
+                    && !matches!(action, Action::Back | Action::Interrupt)
+                {
+                    continue;
+                }
+                let before = (self.page, self.modal);
+                if let Some(exit) = self.handle(&mut runner, action)? {
+                    return Ok(exit);
+                }
+                // Actions queued by the previous screen cannot apply to the next one.
+                if before != (self.page, self.modal) {
+                    break;
                 }
             }
-        }
-    }
-    let username = username.trim().to_owned();
-    let hostname = hostname.trim();
-    let password = password()?;
-    println!(
-        "\nTarget: {} ({}, {})\nHostname: {hostname}\nUser: {username}\nShell: {shell}\nLocale: {locale}\nTime zone: {timezone}\nSecure Boot enrollment: {}\nHibernation: {}",
-        disk.path.display(),
-        terminal_text(&disk.model),
-        size(disk.size),
-        yes_no(secure_boot),
-        yes_no(swap != 0)
-    );
-    if !confirm(&format!(
-        "Permanently erase {} and install?",
-        disk.path.display()
-    ))? {
-        return Ok(Review::Back);
-    }
-    config.identity.hostname = hostname.to_owned();
-    config.identity.locale = locale;
-    config.identity.timezone = timezone;
-    Ok(Review::Install(Options {
-        disk,
-        swap,
-        secure_boot,
-        username,
-        shell,
-        password,
-    }))
-}
-
-fn install_committed(
-    config: &Config,
-    image: &ImageSource,
-    token: &str,
-    options: Options,
-) -> Result<()> {
-    let style = ProgressStyle::with_template("Deploying image [{wide_bar}] {pos}%")?;
-    let bar = ProgressBar::new(100).with_style(style);
-    let ignore = SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty());
-    // SAFETY: this single-threaded installer temporarily ignores SIGINT during disk writes.
-    let previous = unsafe { sigaction(Signal::SIGINT, &ignore)? };
-    let result = install::run(
-        config,
-        image,
-        token,
-        options,
-        |step| {
-            writeln!(io::stdout().lock(), "{step}")?;
-            Ok(())
-        },
-        |percent| match percent {
-            Some(percent) => bar.set_position(percent),
-            None => bar.finish_and_clear(),
-        },
-    );
-    // SAFETY: restore the action returned by the kernel for this same signal.
-    let restored = unsafe { sigaction(Signal::SIGINT, &previous) };
-    result?;
-    restored.context("restore interrupt handler")?;
-    Ok(())
-}
-
-fn select_disk(minimum: u64) -> Result<Option<Disk>> {
-    loop {
-        let mut available = Vec::new();
-        let mut labels = Vec::new();
-        for disk in disk::list()? {
-            let description = format!(
-                "{} — {} ({})",
-                disk.path.display(),
-                terminal_text(&disk.model),
-                size(disk.size)
-            );
-            if let Some(reason) = &disk.unavailable {
-                eprintln!("{description}: {reason}");
-            } else if disk.size < minimum {
-                eprintln!("{description}: needs at least {}", size(minimum));
-            } else {
-                available.push(disk);
-                labels.push(description);
+            self.poll_install(&mut runner, &signals);
+            if self.scan.update() && self.page == Page::Target && self.modal.is_none() {
+                self.render(&mut runner);
+            }
+            if self.page == Page::Reboot {
+                if self
+                    .reboot_at
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Ok(Exit::Reboot);
+                }
+                self.update_countdown(&mut runner);
             }
         }
-        labels.extend(["Refresh drives".into(), "Back".into()]);
-        match Select::new()
-            .with_prompt("Target drive")
-            .items(&labels)
-            .default(0)
-            .interact_opt()?
-        {
-            Some(index) if index == available.len() => continue,
-            Some(index) => return Ok(available.into_iter().nth(index)),
-            None => return Ok(None),
-        }
     }
-}
 
-fn select_locale(current: &str) -> Result<Option<String>> {
-    let mut labels = vec![format!("Configured ({current})")];
-    labels.extend(LOCALES.iter().map(|(label, _)| (*label).into()));
-    Ok(Select::new()
-        .with_prompt("Language")
-        .items(&labels)
-        .default(0)
-        .interact_opt()?
-        .map(|index| {
-            index
-                .checked_sub(1)
-                .and_then(|index| LOCALES.get(index))
-                .map_or(current, |(_, locale)| *locale)
-                .into()
-        }))
-}
-
-fn select_timezone(current: &str) -> Result<Option<String>> {
-    let table = match fs::read_to_string("/usr/share/zoneinfo/zone1970.tab") {
-        Ok(table) => table.into(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            include_str!("zone1970.tab").into()
-        }
-        Err(error) => return Err(error).context("read zoneinfo table"),
-    };
-    let table: std::borrow::Cow<'_, str> = table;
-    let mut zones = vec![current, "UTC"];
-    zones.extend(
-        table
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| line.split('\t').nth(2)),
-    );
-    zones.sort_unstable();
-    zones.dedup();
-    let index = zones
-        .binary_search(&current)
-        .map_err(|_| anyhow::anyhow!("configured time zone not found"))?;
-    Ok(FuzzySelect::new()
-        .with_prompt("Time zone (type to search)")
-        .items(&zones)
-        .default(index)
-        .interact_opt()?
-        .and_then(|index| zones.get(index))
-        .map(ToString::to_string))
-}
-
-fn password() -> Result<Zeroizing<String>> {
-    loop {
-        let value = Zeroizing::new(
-            Password::new()
-                .with_prompt("Password")
-                .validate_with(|value: &String| {
-                    if value.contains(['\n', '\r', '\0']) {
-                        Err("Invalid password")
-                    } else {
-                        Ok(())
+    fn handle(&mut self, root: &mut Cursive, action: Action) -> Result<Option<Exit>> {
+        let action = if matches!(action, Action::Interrupt) && self.installation_running() {
+            Action::Back
+        } else {
+            action
+        };
+        if let Some(modal) = self.modal {
+            match action {
+                Action::Back => self.close_modal(root),
+                Action::Confirm => {
+                    self.close_modal(root);
+                    match modal {
+                        Modal::Erase => self.goto(root, Page::Identity),
+                        Modal::Reboot => return Ok(Some(Exit::Reboot)),
+                        Modal::Firmware => return Ok(Some(Exit::Firmware)),
+                        Modal::Failure => self.goto(root, Page::Welcome),
+                        Modal::Cancel => {
+                            if let Some(install) = &mut self.installation {
+                                install.cancel();
+                            }
+                        }
                     }
-                })
-                .interact()?,
-        );
-        let repeated = Zeroizing::new(Password::new().with_prompt("Repeat password").interact()?);
-        if *value == *repeated {
-            return Ok(value);
+                }
+                _ => (),
+            }
+            return Ok(None);
         }
-        eprintln!("Passwords do not match.");
+        match action {
+            Action::Interrupt => return Ok(Some(Exit::Quit)),
+            Action::Recovery => return Ok(Some(Exit::Recovery)),
+            Action::RequestReboot => self.show_modal(root, Modal::Reboot),
+            Action::Reboot => return Ok(Some(Exit::Reboot)),
+            Action::Firmware => self.show_modal(root, Modal::Firmware),
+            Action::Start => {
+                self.target = None;
+                self.installation = None;
+                self.identity.clear_passwords();
+                self.zones.reset_filter();
+                self.options = BootOptions::new(self.minimum);
+                self.scan.refresh();
+                self.goto(root, Page::Target);
+            }
+            Action::Refresh if self.page == Page::Target => {
+                self.target = None;
+                self.scan.refresh();
+                self.render(root);
+            }
+            Action::ChooseDisk(index)
+                if self.page == Page::Target
+                    && self.scan.disks.get(index).is_some_and(|disk| {
+                        disk.unavailable.is_none() && disk.size >= self.minimum
+                    }) =>
+            {
+                self.target = Some(index);
+                self.show_modal(root, Modal::Erase);
+            }
+            Action::Identity if self.page == Page::Identity => {
+                if let Err(error) = self.identity.validate(root) {
+                    self.identity.show_error(root, &error.to_string());
+                } else {
+                    self.goto(root, Page::Timezone);
+                }
+            }
+            Action::Zone if self.page == Page::Timezone => {
+                if let Some(zone) = self.zones.selected(root) {
+                    self.config.identity.timezone = zone;
+                    self.goto(root, Page::Options);
+                }
+            }
+            Action::Toggle(option) if self.page == Page::Options => {
+                self.options.focus = pages::option_focus(root);
+                match option {
+                    BootOption::SecureBoot if self.options.setup_mode() => {
+                        self.options.enroll = !self.options.enroll
+                    }
+                    BootOption::Hibernate
+                        if self.disk().is_some_and(|disk| self.options.fits(disk.size)) =>
+                    {
+                        self.options.hibernate = !self.options.hibernate
+                    }
+                    _ => (),
+                }
+                self.render(root);
+            }
+            Action::Review if self.page == Page::Options => self.goto(root, Page::Review),
+            Action::Install if self.page == Page::Review => self.start_install(root)?,
+            Action::InstallDone if self.page == Page::Install && !self.installation_running() => {
+                self.goto(root, Page::Welcome)
+            }
+            Action::Back => match self.page {
+                Page::Welcome => return Ok(Some(Exit::Quit)),
+                Page::Target => self.goto(root, Page::Welcome),
+                Page::Install => match &mut self.installation {
+                    Some(install) if install.running() && install.can_cancel() => {
+                        self.show_modal(root, Modal::Cancel)
+                    }
+                    Some(install) if install.running() => install.notify_committed(),
+                    _ => self.goto(root, Page::Welcome),
+                },
+                Page::Identity => self.goto(root, Page::Target),
+                Page::Timezone => self.goto(root, Page::Identity),
+                Page::Options => self.goto(root, Page::Timezone),
+                Page::Review => self.goto(root, Page::Options),
+                Page::Reboot => self.reboot_at = None,
+            },
+            Action::StopCountdown => self.reboot_at = None,
+            Action::Scroll(up) if self.page == Page::Install => Installation::scroll(root, up),
+            _ => (),
+        }
+        Ok(None)
+    }
+
+    fn installation_running(&self) -> bool {
+        self.installation
+            .as_ref()
+            .is_some_and(Installation::running)
+    }
+
+    fn disk(&self) -> Option<&Disk> {
+        self.target.and_then(|index| self.scan.disks.get(index))
+    }
+
+    fn goto(&mut self, root: &mut Cursive, page: Page) {
+        match self.page {
+            Page::Identity => self.identity.save(root),
+            Page::Timezone => self.zones.save(root),
+            Page::Options => self.options.focus = pages::option_focus(root),
+            _ => (),
+        }
+        self.page = page;
+        self.render(root);
     }
 }
 
-fn choose(prompt: &str, choices: &[(&str, Action)]) -> Result<Action> {
-    let labels: Vec<_> = choices.iter().map(|(label, _)| label).collect();
-    Ok(Select::new()
-        .with_prompt(prompt)
-        .items(&labels)
-        .default(0)
-        .interact_opt()?
-        .and_then(|index| choices.get(index))
-        .map_or(Action::Back, |(_, action)| *action))
+struct Signals {
+    raised: Arc<AtomicBool>,
+    registrations: Vec<SigId>,
 }
 
-fn confirm(prompt: &str) -> Result<bool> {
-    Ok(Confirm::new()
-        .with_prompt(prompt)
-        .default(false)
-        .interact_opt()?
-        == Some(true))
-}
-
-fn recovery_shell() -> Result<()> {
-    let shell = if std::path::Path::new("/bin/bash").is_file() {
-        "/bin/bash"
-    } else {
-        "/bin/sh"
-    };
-    let status = Command::new(shell)
-        .status()
-        .context("start recovery shell")?;
-    if !status.success() {
-        eprintln!("Recovery shell exited with {status}");
-    }
-    Ok(())
-}
-
-fn restart(mounts: &mut Mounts, setup: bool) -> Result<()> {
-    mounts.cleanup()?;
-    if setup {
-        firmware::reboot_to_setup()?;
-    }
-    sync();
-    reboot(RebootMode::RB_AUTOBOOT)
-        .map(|never| match never {})
-        .context("reboot")
-}
-
-fn terminal_text(value: &str) -> String {
-    value.chars().filter(|c| !c.is_control()).collect()
-}
-
-fn size(bytes: u64) -> String {
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+impl Signals {
+    fn register() -> Result<Self> {
+        let mut signals = Self {
+            raised: Arc::new(AtomicBool::new(false)),
+            registrations: Vec::new(),
+        };
+        for signal in [SIGHUP, SIGINT, SIGTERM] {
+            signals.registrations.push(signal_hook::flag::register(
+                signal,
+                Arc::clone(&signals.raised),
+            )?);
+        }
+        Ok(signals)
     }
 }
 
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for id in self.registrations.drain(..) {
+            unregister(id);
+        }
+    }
 }

@@ -18,6 +18,7 @@ use crate::system::Mounts;
 
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(crate) struct ImageSource {
     pub(crate) path: Option<PathBuf>,
     pub(crate) target: String,
