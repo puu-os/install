@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) Opinsys Oy 2026
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -819,6 +819,10 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
     let mut directories = vec![(target.to_owned(), source.metadata()?.permissions())];
     for entry in WalkDir::new(&source).min_depth(1) {
         let entry = entry?;
+        // WalkDir is depth-first: restore each directory as soon as we leave it.
+        for (path, permissions) in directories.drain(entry.depth()..).rev() {
+            fs::set_permissions(path, permissions)?;
+        }
         let destination = target.join(entry.path().strip_prefix(&source)?);
         let meta = entry.metadata()?;
         if meta.is_dir() {
@@ -849,12 +853,17 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
         } else {
             if meta.nlink() > 1 {
                 match hard_links.entry((meta.dev(), meta.ino())) {
-                    std::collections::btree_map::Entry::Occupied(first) => {
-                        fs::hard_link(first.get(), destination)?;
+                    Entry::Occupied(mut first) => {
+                        let (path, remaining) = first.get_mut();
+                        fs::hard_link(&*path, destination)?;
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            first.remove();
+                        }
                         continue;
                     }
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(destination.clone());
+                    Entry::Vacant(slot) => {
+                        slot.insert((destination.clone(), meta.nlink() - 1));
                     }
                 }
             }
