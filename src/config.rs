@@ -288,20 +288,16 @@ impl Seed {
 }
 
 fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    let (unit, digits) = value
-        .split_at_checked(value.len().saturating_sub(1))
-        .and_then(|(digits, unit)| Some((unit.as_bytes().first().copied()?, digits)))
-        .ok_or_else(|| D::Error::custom("expected a size such as 512M or 64G"))?;
-    let multiplier = match unit {
-        b'K' => 1 << 10,
-        b'M' => MIB,
-        b'G' => GIB,
-        b'T' => 1 << 40,
-        b'P' => 1 << 50,
+    let mut value = String::deserialize(deserializer)?;
+    let multiplier = match value.pop() {
+        Some('K') => 1 << 10,
+        Some('M') => MIB,
+        Some('G') => GIB,
+        Some('T') => 1 << 40,
+        Some('P') => 1 << 50,
         _ => return Err(D::Error::custom("size must use K, M, G, T or P")),
     };
-    digits
+    value
         .parse::<u64>()
         .ok()
         .and_then(|count| count.checked_mul(multiplier))
@@ -310,10 +306,14 @@ fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
 }
 
 fn normalize_optional(value: &mut Option<String>) {
-    *value = value
-        .take()
-        .map(|value| value.trim_ascii().to_owned())
-        .filter(|value| !value.is_empty());
+    if let Some(text) = value {
+        let trimmed = text.trim_ascii();
+        if trimmed.is_empty() {
+            *value = None;
+        } else if trimmed.len() != text.len() {
+            *text = trimmed.to_owned();
+        }
+    }
 }
 
 fn absolute_path(field: &str, path: &mut PathBuf) -> Result<()> {
@@ -360,14 +360,11 @@ fn token(field: &str, text: &str) -> Result<()> {
 
 fn kernel_arg(arg: &str) -> Result<()> {
     token("kernel argument", arg)?;
-    let key = arg
-        .split_once('=')
-        .map_or(arg, |(key, _)| key)
-        .replace('-', "_");
+    let key = arg.split_once('=').map_or(arg, |(key, _)| key);
     ensure!(
         !matches!(
-            key.as_str(),
-            "resume" | "resume_offset" | "noresume" | "systemd.zram"
+            key,
+            "resume" | "resume_offset" | "resume-offset" | "noresume" | "systemd.zram"
         ),
         "kernel argument {arg:?} conflicts with installer-managed swap; use Hibernate instead"
     );
