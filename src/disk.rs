@@ -362,10 +362,11 @@ impl PartitionDevice {
             .writable(true)
             .logical_block_size(self.block_size)
             .create_from_device(self.file.try_clone()?, Some(crypto::uuid()?))?;
-        for part in partitions.values() {
-            self.clear_partition_edges(part)?;
-        }
         gpt.update_partitions(partitions)?;
+        let zeros = vec![0; usize::try_from(MIB)?];
+        for part in gpt.partitions().values() {
+            self.clear_partition_edges(part, &zeros)?;
+        }
         let mbr_sectors = u32::try_from(self.sectors - 1).unwrap_or(u32::MAX);
         ProtectiveMBR::with_lb_size(mbr_sectors).overwrite_lba0(&mut &self.file)?;
         gpt.write()?;
@@ -376,16 +377,15 @@ impl PartitionDevice {
         Ok(())
     }
 
-    fn clear_partition_edges(&self, part: &Partition) -> Result<()> {
+    fn clear_partition_edges(&self, part: &Partition, zeros: &[u8]) -> Result<()> {
         let sector = u64::from(self.block_size);
         let start = part.first_lba * sector;
         let length = (part.last_lba - part.first_lba + 1) * sector;
         let edge_bytes = length.min(MIB);
-        let zeros = vec![0; usize::try_from(edge_bytes)?];
-        self.file.write_all_at(&zeros, start)?;
+        let edge = &zeros[..usize::try_from(edge_bytes)?];
+        self.file.write_all_at(edge, start)?;
         if length > edge_bytes {
-            self.file
-                .write_all_at(&zeros, start + length - edge_bytes)?;
+            self.file.write_all_at(edge, start + length - edge_bytes)?;
         }
         Ok(())
     }
