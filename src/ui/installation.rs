@@ -478,12 +478,16 @@ impl Output {
     }
 
     fn text(&self) -> String {
-        let mut text = String::new();
+        let pending = Self::line(&self.pending);
+        let bytes: usize = self.lines.iter().map(|line| line.len() + 1).sum();
+        let mut text = String::with_capacity(
+            bytes + pending.len() + self.error.as_ref().map_or(0, |error| error.len() + 1),
+        );
         for line in &self.lines {
             text.push_str(line);
             text.push('\n');
         }
-        text.push_str(&Self::line(&self.pending));
+        text.push_str(&pending);
         if let Some(error) = &self.error {
             text.push('\n');
             text.push_str(error);
@@ -493,6 +497,9 @@ impl Output {
 
     fn line(bytes: &[u8]) -> String {
         let text = String::from_utf8_lossy(bytes);
+        if !text.chars().any(char::is_control) {
+            return text.into_owned();
+        }
         cursive::utils::markup::ansi::parse(&*text)
             .spans()
             .flat_map(|span| span.content.chars())
