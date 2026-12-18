@@ -739,28 +739,9 @@ fn replace_link(source: &Path, target: &Path) -> Result<()> {
 }
 
 fn checked_path(base: &Path, relative: &Path) -> Result<PathBuf> {
-    use std::path::Component;
-    let path = base.join(relative);
-    let mut current = base.to_owned();
     let parent = relative.parent().context("missing target directory")?;
-    for component in parent.components() {
-        let Component::Normal(name) = component else {
-            anyhow::bail!("invalid deployment path {}", relative.display())
-        };
-        current.push(name);
-        match current.symlink_metadata() {
-            Ok(meta) => ensure!(
-                meta.is_dir(),
-                "target {} is not a directory",
-                current.display()
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            Err(error) => {
-                return Err(error).with_context(|| format!("inspect {}", current.display()));
-            }
-        }
-    }
-    Ok(path)
+    let name = relative.file_name().context("missing target file name")?;
+    Ok(system::checked_dir(base, parent)?.join(name))
 }
 
 fn seed_store(log: &mut Log, root: &Path, seed: &Seed) -> Result<()> {

@@ -29,6 +29,23 @@ pub(crate) fn make_mounts_private() -> nix::Result<()> {
     mount::<str, str, str, str>(None, "/", None, MsFlags::MS_PRIVATE | MsFlags::MS_REC, None)
 }
 
+/// Resolve a relative directory beneath a trusted base, allowing missing directories.
+pub(crate) fn checked_dir(base: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut path = base.to_owned();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            anyhow::bail!("invalid deployment path {}", relative.display());
+        };
+        path.push(name);
+        match path.symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_dir(), "not a directory: {}", path.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+        }
+    }
+    Ok(path)
+}
+
 #[derive(Default)]
 pub(crate) struct Mounts(Vec<PathBuf>);
 
