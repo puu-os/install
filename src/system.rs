@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) Opinsys Oy 2026
 
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -245,8 +244,6 @@ impl Log {
     }
 }
 
-pub(crate) fn resolve_program(program: &OsStr) -> Result<PathBuf> {
-    let resolved = which::which(program)
-        .with_context(|| format!("find executable {}", program.to_string_lossy()))?;
-    Ok(resolved)
+pub(crate) fn resolve_program(program: &str) -> Result<PathBuf> {
+    which::which(program).with_context(|| format!("find executable {program}"))
 }

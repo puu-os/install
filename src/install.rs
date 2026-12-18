@@ -158,19 +158,15 @@ pub(crate) fn run(
     mut observer: impl Observer,
 ) -> Result<()> {
     Step::Dependencies.start(&mut log, &mut observer)?;
-    let mut commands = BTreeMap::new();
-    for program in ["bootc", "bootctl", "mkfs.fat", "mkfs.xfs", "mke2fs"]
-        .into_iter()
-        .chain(options.swap.is_some().then_some("mkswap"))
-    {
-        commands.insert(program, system::resolve_program(OsStr::new(program))?);
-    }
-    let command = |name: &str| {
-        commands
-            .get(name)
-            .map(Command::new)
-            .with_context(|| format!("missing resolved program {name}"))
-    };
+    let bootc = system::resolve_program("bootc")?;
+    system::resolve_program("bootctl")?;
+    let mkfs_fat = system::resolve_program("mkfs.fat")?;
+    let mkfs_xfs = system::resolve_program("mkfs.xfs")?;
+    let mke2fs = system::resolve_program("mke2fs")?;
+    let mkswap = options
+        .swap
+        .map(|_| system::resolve_program("mkswap"))
+        .transpose()?;
     if options.secure_boot {
         Step::SetupMode.start(&mut log, &mut observer)?;
         ensure!(
@@ -187,20 +183,20 @@ pub(crate) fn run(
     let layout = options.disk.partition(config, options.swap)?;
     Step::FormatEfi.start(&mut log, &mut observer)?;
     log.run(
-        command("mkfs.fat")?
+        Command::new(mkfs_fat)
             .args(["-F32", "-n", "EFI", "-i", &esp_volume_id])
             .arg(&layout.esp),
     )?;
     Step::FormatRoot.start(&mut log, &mut observer)?;
     log.run(
-        command("mkfs.xfs")?
+        Command::new(mkfs_xfs)
             .args(["-f", "-L", &config.labels.root, "-m", &root_uuid])
             .arg(&layout.root),
     )?;
     let swap_id = if let Some(swap) = &layout.swap {
         Step::FormatSwap.start(&mut log, &mut observer)?;
         log.run(
-            command("mkswap")?
+            Command::new(mkswap.context("missing mkswap for swap partition")?)
                 .args(["-L", &config.labels.swap, "-U", &swap.id.to_string()])
                 .arg(&swap.path),
         )?;
@@ -210,7 +206,7 @@ pub(crate) fn run(
     };
     Step::FormatHome.start(&mut log, &mut observer)?;
     log.run(
-        command("mke2fs")?
+        Command::new(mke2fs)
             .args([
                 "-t",
                 "ext4",
@@ -229,14 +225,11 @@ pub(crate) fn run(
     let target = Path::new(TARGET);
     mounts.mount(&layout.root, target, Some("xfs"), MsFlags::empty(), None)?;
     Step::Deploy.start(&mut log, &mut observer)?;
-    let bootc = commands
-        .get("bootc")
-        .context("missing resolved bootc executable")?;
-    install_image(&mut log, bootc, config, &verified, swap_id, |percent| {
+    install_image(&mut log, &bootc, config, &verified, swap_id, |percent| {
         observer.progress(percent)
     })?;
     Step::MountHome.start(&mut log, &mut observer)?;
-    let deployment = resolve_deployment(&mut mounts, &mut log, bootc)?;
+    let deployment = resolve_deployment(&mut mounts, &mut log, &bootc)?;
     let home = deployment.join("var/home");
     mounts.mount(&layout.home, &home, Some("ext4"), MsFlags::empty(), None)?;
     Step::ConfigureMounts.start(&mut log, &mut observer)?;
