@@ -536,13 +536,13 @@ impl Wizard {
         let fits = self.disk().is_some_and(|disk| options.fits(disk.size));
         let swap_note = match &options.swap {
             Ok(_) if fits => String::new(),
-            Ok((_, required)) => format!(" (needs {} disk)", size(*required)),
+            Ok(plan) => format!(" (needs {} disk)", size(plan.required)),
             Err(error) => format!(" (unavailable: {})", terminal_text(&error.to_string())),
         };
         menu.add(
             format!(
                 "[{}] Hibernate — enable disk-backed resume{swap_note}",
-                check(options.hibernate)
+                check(options.selected_swap().is_some())
             ),
             fits.then_some(Action::Toggle(BootOption::Hibernate)),
         );
@@ -597,11 +597,9 @@ impl Wizard {
             ));
             layout.add_child(field("Capacity", TextView::new(size(disk.size))));
         }
-        let hibernate = match self.options.swap.as_ref() {
-            Ok((bytes, _)) if self.options.hibernate => {
-                format!("Enabled ({} swap partition)", size(*bytes))
-            }
-            _ => "Disabled (zram)".into(),
+        let hibernate = match self.options.selected_swap() {
+            Some(bytes) => format!("Enabled ({} swap partition)", size(bytes.get())),
+            None => "Disabled (zram)".into(),
         };
         let language = LOCALES
             .iter()

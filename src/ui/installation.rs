@@ -511,15 +511,7 @@ impl Output {
 impl Wizard {
     pub(super) fn start_install(&mut self, root: &mut Cursive) -> Result<()> {
         let disk = self.disk().context("no install target selected")?.clone();
-        let swap = if self.options.hibernate {
-            self.options
-                .swap
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error:#}"))?
-                .0
-        } else {
-            0
-        };
+        let swap = self.options.selected_swap();
         let identity = &mut Arc::make_mut(&mut self.config).identity;
         identity.hostname.clone_from(&self.identity.hostname);
         identity.locale.clone_from(&self.identity.locale);

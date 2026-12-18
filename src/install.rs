@@ -38,7 +38,7 @@ pub(crate) const BOOTC_CHILD: &str = "--internal-bootc-child";
 
 pub(crate) struct Options {
     pub(crate) disk: Disk,
-    pub(crate) swap: u64,
+    pub(crate) swap: Option<NonZeroU64>,
     pub(crate) secure_boot: bool,
     pub(crate) username: String,
     pub(crate) shell: &'static str,
@@ -121,7 +121,7 @@ impl Step {
     pub(crate) fn enabled(self, config: &Config, options: &Options) -> bool {
         match self {
             Self::SetupMode | Self::Sign | Self::Enroll => options.secure_boot,
-            Self::FormatSwap => options.swap != 0,
+            Self::FormatSwap => options.swap.is_some(),
             Self::K3s => config.k3s.is_some(),
             Self::Seed => !config.seeds.is_empty(),
             _ => true,
@@ -161,7 +161,7 @@ pub(crate) fn run(
     let mut commands = BTreeMap::new();
     for program in ["bootc", "bootctl", "mkfs.fat", "mkfs.xfs", "mke2fs"]
         .into_iter()
-        .chain((options.swap != 0).then_some("mkswap"))
+        .chain(options.swap.is_some().then_some("mkswap"))
     {
         commands.insert(program, system::resolve_program(OsStr::new(program))?);
     }
@@ -197,14 +197,17 @@ pub(crate) fn run(
             .args(["-f", "-L", &config.labels.root, "-m", &root_uuid])
             .arg(&layout.root),
     )?;
-    if let Some((device, id)) = layout.swap.as_ref().zip(layout.swap_id) {
+    let swap_id = if let Some(swap) = &layout.swap {
         Step::FormatSwap.start(&mut log, &mut observer)?;
         log.run(
             command("mkswap")?
-                .args(["-L", &config.labels.swap, "-U", &id.to_string()])
-                .arg(device),
+                .args(["-L", &config.labels.swap, "-U", &swap.id.to_string()])
+                .arg(&swap.path),
         )?;
-    }
+        Some(swap.id)
+    } else {
+        None
+    };
     Step::FormatHome.start(&mut log, &mut observer)?;
     log.run(
         command("mke2fs")?
@@ -229,21 +232,16 @@ pub(crate) fn run(
     let bootc = commands
         .get("bootc")
         .context("missing resolved bootc executable")?;
-    install_image(
-        &mut log,
-        bootc,
-        config,
-        &verified,
-        layout.swap_id,
-        |percent| observer.progress(percent),
-    )?;
+    install_image(&mut log, bootc, config, &verified, swap_id, |percent| {
+        observer.progress(percent)
+    })?;
     Step::MountHome.start(&mut log, &mut observer)?;
     let deployment = resolve_deployment(&mut mounts, &mut log, bootc)?;
     let home = deployment.join("var/home");
     mounts.mount(&layout.home, &home, Some("ext4"), MsFlags::empty(), None)?;
     Step::ConfigureMounts.start(&mut log, &mut observer)?;
     let etc = deployment.join("etc");
-    configure_mounts(&etc, layout.esp_id, layout.home_id, layout.swap_id)?;
+    configure_mounts(&etc, layout.esp_id, layout.home_id, swap_id)?;
     Step::Firstboot.start(&mut log, &mut observer)?;
     firstboot(deployment, config)?;
     if let Some(cluster) = &config.k3s {

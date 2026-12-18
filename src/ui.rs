@@ -6,6 +6,7 @@ mod pages;
 mod widgets;
 
 use std::io::{self, IsTerminal};
+use std::num::NonZeroU64;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,11 +142,16 @@ impl Drop for DiskScan {
     }
 }
 
+struct SwapPlan {
+    bytes: NonZeroU64,
+    required: u64,
+    enabled: bool,
+}
+
 struct BootOptions {
     firmware: Result<Option<bool>>,
-    swap: Result<(u64, u64)>,
+    swap: Result<SwapPlan>,
     enroll: bool,
-    hibernate: bool,
     focus: usize,
 }
 
@@ -155,15 +161,18 @@ impl BootOptions {
         let enroll = matches!(firmware, Ok(Some(true)));
         let swap = disk::swap_bytes().and_then(|bytes| {
             let required = minimum
-                .checked_add(bytes)
+                .checked_add(bytes.get())
                 .context("partition sizes overflow")?;
-            Ok((bytes, required))
+            Ok(SwapPlan {
+                bytes,
+                required,
+                enabled: false,
+            })
         });
         Self {
             firmware,
             swap,
             enroll,
-            hibernate: false,
             focus: 0,
         }
     }
@@ -175,7 +184,15 @@ impl BootOptions {
     fn fits(&self, capacity: u64) -> bool {
         self.swap
             .as_ref()
-            .is_ok_and(|(_, required)| capacity >= *required)
+            .is_ok_and(|plan| capacity >= plan.required)
+    }
+
+    fn selected_swap(&self) -> Option<NonZeroU64> {
+        self.swap
+            .as_ref()
+            .ok()
+            .filter(|plan| plan.enabled)
+            .map(|plan| plan.bytes)
     }
 }
 
@@ -403,10 +420,13 @@ impl Wizard {
                     BootOption::SecureBoot if self.options.setup_mode() => {
                         self.options.enroll = !self.options.enroll
                     }
-                    BootOption::Hibernate
-                        if self.disk().is_some_and(|disk| self.options.fits(disk.size)) =>
-                    {
-                        self.options.hibernate = !self.options.hibernate
+                    BootOption::Hibernate => {
+                        if let Some(capacity) = self.disk().map(|disk| disk.size)
+                            && let Ok(plan) = &mut self.options.swap
+                            && capacity >= plan.required
+                        {
+                            plan.enabled = !plan.enabled;
+                        }
                     }
                     _ => (),
                 }

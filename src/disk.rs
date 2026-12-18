@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -65,12 +66,16 @@ pub(crate) struct Layout {
     pub(crate) esp: PathBuf,
     pub(crate) root: PathBuf,
     pub(crate) home: PathBuf,
-    pub(crate) swap: Option<PathBuf>,
+    pub(crate) swap: Option<SwapPartition>,
     pub(crate) esp_id: Uuid,
     pub(crate) esp_start: u64,
     pub(crate) esp_size: u64,
     pub(crate) home_id: Uuid,
-    pub(crate) swap_id: Option<Uuid>,
+}
+
+pub(crate) struct SwapPartition {
+    pub(crate) path: PathBuf,
+    pub(crate) id: Uuid,
 }
 
 pub(crate) fn list() -> Result<Vec<Disk>> {
@@ -185,23 +190,25 @@ fn available(path: &Path, identity: &Identity) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn swap_bytes() -> Result<u64> {
+pub(crate) fn swap_bytes() -> Result<NonZeroU64> {
     let ram = nix::sys::sysinfo::sysinfo()?.ram_total();
     ensure!(ram != 0, "kernel reported no RAM");
     let gib = ram as f64 / GIB as f64;
     ((gib + gib.sqrt()).ceil() as u64)
         .checked_mul(GIB)
+        .and_then(NonZeroU64::new)
         .context("swap size overflows")
 }
 
 impl Disk {
-    pub(crate) fn partition(&self, config: &Config, swap: u64) -> Result<Layout> {
+    pub(crate) fn partition(&self, config: &Config, swap: Option<NonZeroU64>) -> Result<Layout> {
+        let swap_bytes = swap.map_or(0, NonZeroU64::get);
         let device = PartitionDevice::open(self)?;
         let bytes = self.size;
         let sector = u64::from(device.block_size);
         let minimum = config
             .minimum_bytes()?
-            .checked_add(swap)
+            .checked_add(swap_bytes)
             .context("drive capacity requirement overflows")?;
         ensure!(
             bytes >= minimum,
@@ -221,7 +228,7 @@ impl Disk {
             / align)
             * align;
         let root_limit = (home_start
-            .checked_sub(swap.div_ceil(sector))
+            .checked_sub(swap_bytes.div_ceil(sector))
             .context("no room for swap")?
             / align)
             * align;
@@ -231,7 +238,6 @@ impl Disk {
         );
         let esp_id = crypto::uuid()?;
         let home_id = crypto::uuid()?;
-        let swap_id = (swap > 0).then(crypto::uuid).transpose()?;
         let part_path = |n: u32| -> Result<PathBuf> {
             let name = self
                 .path
@@ -275,9 +281,7 @@ impl Disk {
                 ),
             ),
         ]);
-        let mut home_n = 3;
-        let mut swap_path = None;
-        if swap_id.is_some() {
+        let swap = if swap.is_some() {
             partitions.insert(
                 3,
                 create(
@@ -288,9 +292,14 @@ impl Disk {
                     home_start - 1,
                 ),
             );
-            swap_path = Some(part_path(3)?);
-            home_n += 1;
-        }
+            Some(SwapPartition {
+                path: part_path(3)?,
+                id: crypto::uuid()?,
+            })
+        } else {
+            None
+        };
+        let home_n = if swap.is_some() { 4 } else { 3 };
         partitions.insert(
             home_n,
             create(
@@ -305,12 +314,11 @@ impl Disk {
             esp: part_path(1)?,
             root: part_path(2)?,
             home: part_path(home_n)?,
-            swap: swap_path,
+            swap,
             esp_id,
             esp_start,
             esp_size,
             home_id,
-            swap_id,
         };
         device.write_table(partitions)?;
         layout.wait_for_devices()?;
@@ -396,7 +404,7 @@ impl Layout {
         let until = Instant::now() + Duration::from_secs(30);
         for part in [&self.esp, &self.root, &self.home]
             .into_iter()
-            .chain(self.swap.iter())
+            .chain(self.swap.iter().map(|swap| &swap.path))
         {
             while !part
                 .metadata()
