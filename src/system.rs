@@ -42,6 +42,11 @@ impl Mounts {
         data: Option<&str>,
     ) -> Result<()> {
         fs::create_dir_all(target).with_context(|| format!("create {}", target.display()))?;
+        ensure!(
+            target.symlink_metadata()?.is_dir(),
+            "invalid mount point {}",
+            target.display()
+        );
         mount(Some(source), target, kind, flags, data)
             .with_context(|| format!("mount {} at {}", source.display(), target.display()))?;
         self.record(target);
