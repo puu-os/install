@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -80,14 +80,33 @@ impl Drop for Mounts {
 }
 
 pub(crate) fn read_secret(path: &Path) -> Result<Zeroizing<String>> {
-    let mut secret = Zeroizing::new(String::new());
-    BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?)
-        .read_line(&mut secret)
-        .with_context(|| format!("read {}", path.display()))?;
-    let len = secret.trim_end_matches(['\r', '\n']).len();
-    secret.truncate(len);
-    ensure!(!secret.contains('\0'), "token contains a NUL byte");
-    Ok(secret)
+    const MAX_TOKEN: usize = 16 * 1024;
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    // Read the first line without leaving copies in a BufReader or growing a String.
+    let mut bytes = Zeroizing::new(vec![0; MAX_TOKEN + 1]);
+    let mut len = 0;
+    while len < bytes.len() {
+        let count = match file.read(&mut bytes[len..]) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        if let Some(end) = bytes[len..len + count].iter().position(|&b| b == b'\n') {
+            len += end;
+            break;
+        }
+        len += count;
+    }
+    ensure!(len <= MAX_TOKEN, "k3s token exceeds {MAX_TOKEN} bytes");
+    let token = str::from_utf8(&bytes[..len])
+        .context("invalid UTF-8 in k3s token")?
+        .trim_ascii();
+    ensure!(
+        !token.chars().any(char::is_control),
+        "control character in k3s token"
+    );
+    Ok(Zeroizing::new(token.to_owned()))
 }
 
 fn temp_path(parent: &Path, prefix: &str) -> Result<PathBuf> {

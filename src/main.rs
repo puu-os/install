@@ -67,18 +67,11 @@ fn run(args: Args) -> Result<()> {
         .map(system::read_secret)
         .transpose()?
         .unwrap_or_default();
-    if config
-        .k3s
-        .as_ref()
-        .is_some_and(|k3s| k3s.role == Role::Agent)
+    if let Some(k3s) = &config.k3s
+        && k3s.role == Role::Agent
     {
         ensure!(
-            config
-                .k3s
-                .as_ref()
-                .and_then(|k3s| k3s.server_url.as_ref())
-                .is_some()
-                && !token.is_empty(),
+            k3s.server_url.is_some() && !token.is_empty(),
             "k3s agent role requires k3s.serverUrl and --k3s-token-file"
         );
     }

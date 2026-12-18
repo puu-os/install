@@ -43,7 +43,10 @@ k3s: null                  # optional {role, serverUrl, nodeName}
 kernelArgs: []
 serialConsole: {}          # map of machine name -> console
 ```
-Optional K3s token must be passed via `--k3s-token-file`.
+
+For the K3s agent role, set `k3s.serverUrl` and pass `--k3s-token-file`.
+The installer reads the first line (up to 16 KiB) and trims surrounding ASCII
+whitespace. The resulting token must not be empty or contain control characters.
 
 ## Installation
 

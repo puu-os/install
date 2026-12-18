@@ -696,7 +696,7 @@ fn stage_k3s(deployment: &Path, config: &K3s, token: &str) -> Result<()> {
                     .as_deref()
                     .context("missing k3s server URL")?,
             )?;
-            write_assignment(out, "K3S_TOKEN", token.trim_ascii())?;
+            write_assignment(out, "K3S_TOKEN", token)?;
         }
         if let Some(name) = &config.node_name {
             write_assignment(out, "K3S_NODE_NAME", name)?;
