@@ -252,6 +252,7 @@ pub(crate) fn run(
     }
     Step::Homed.start(&mut log, &mut observer)?;
     stage_homed(deployment, config, &options)?;
+    drop(options.password);
     let seeds = &config.seeds;
     if !seeds.is_empty() {
         Step::Seed.start(&mut log, &mut observer)?;
@@ -609,7 +610,7 @@ struct Privileged<'a> {
 fn stage_homed(deployment: &Path, config: &Config, options: &Options) -> Result<()> {
     let name = &options.username;
     let password = options.password.as_str();
-    let hash = Zeroizing::new(password::hash(password).context("hash homed password")?);
+    let hash = password::hash(password).context("hash homed password")?;
     let record = Homed {
         user_name: name,
         real_name: name,

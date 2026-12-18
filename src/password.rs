@@ -9,14 +9,14 @@ use crate::crypto;
 const ALPHABET: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DIGEST_LEN: usize = 64;
 
-pub(crate) fn hash(password: &str) -> Result<String, ErrorStack> {
+pub(crate) fn hash(password: &str) -> Result<Zeroizing<String>, ErrorStack> {
     let salt = crypto::random::<16>()?.map(|byte| ALPHABET[usize::from(byte & 63)]);
     sha512_crypt(password.as_bytes(), &salt)
 }
 
 // SHA-512-crypt ($6$) is the password encoding consumed by systemd-homed.
 // OpenSSL supplies the digest; it does not expose the crypt(3) encoding.
-fn sha512_crypt(key: &[u8], salt: &[u8]) -> Result<String, ErrorStack> {
+fn sha512_crypt(key: &[u8], salt: &[u8]) -> Result<Zeroizing<String>, ErrorStack> {
     let mut sha = MdCtx::new()?;
     sha.digest_init(Md::sha512())?;
     let mut alternate = Zeroizing::new([0; DIGEST_LEN]);
@@ -68,7 +68,9 @@ fn sha512_crypt(key: &[u8], salt: &[u8]) -> Result<String, ErrorStack> {
         finish(&mut sha, &mut result)?;
     }
 
-    let mut encoded = String::from("$6$");
+    // Reserve the prefix, salt, separator and 86 encoded digest characters up front.
+    let mut encoded = Zeroizing::new(String::with_capacity(4 + salt.len() + 86));
+    encoded.push_str("$6$");
     encoded.extend(salt.iter().copied().map(char::from));
     encoded.push('$');
     let mut emit = |mut word: u32, chars| {
