@@ -27,7 +27,7 @@ use crate::disk::Disk;
 use crate::firmware;
 use crate::image::{ImageSource, VerifiedImage};
 use crate::password;
-use crate::system::{self, Log, Mounts, RUN};
+use crate::system::{self, Log, Mounts};
 
 const TARGET: &str = "/run/puu-install/target";
 const DEPLOYMENT: &str = "/run/puu-install/deployment";
@@ -288,7 +288,7 @@ fn install_image(
     let scratch = system::tempdir(&scratch_parent, "puu-bootc-")?;
     let mut binds = Mounts::default();
     binds.bind(scratch.as_path(), Path::new(VAR_TMP))?;
-    let storage_config = Path::new(RUN).join("bootc-storage.conf");
+    let storage_config = scratch.join("bootc-storage.conf");
     let graphroot = scratch.join("containers/storage");
     let runroot = "/run/containers/storage";
     fs::create_dir_all(&graphroot)?;
