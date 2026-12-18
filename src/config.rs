@@ -343,7 +343,7 @@ fn valid_label(field: &str, label: &str, max: usize) -> Result<()> {
 
 fn single_line(field: &str, text: &str) -> Result<()> {
     ensure!(
-        !text.bytes().any(|byte| byte.is_ascii_control()),
+        !text.chars().any(char::is_control),
         "{field} must not contain control characters"
     );
     Ok(())
