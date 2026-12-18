@@ -6,17 +6,17 @@ sha256_digest() {
   local output
 
   if command -v sha256sum >/dev/null 2>&1; then
-    output="$(sha256sum "$1")"
+    output="$(sha256sum <"$1")" || return
   else
-    output="$(shasum -a 256 "$1")"
+    output="$(shasum -a 256 <"$1")" || return
   fi
   printf '%s\n' "${output%% *}"
 }
 
 write_sha256_sidecar() {
   local path="$1"
-  local name
+  local digest
 
-  name="$(basename -- "$path")"
-  printf '%s  %s\n' "$(sha256_digest "$path")" "$name" >"$path.sha256"
+  digest="$(sha256_digest "$path")" || return
+  printf '%s  %s\n' "$digest" "${path##*/}" >"$path.sha256"
 }
