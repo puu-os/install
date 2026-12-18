@@ -8,13 +8,13 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use nix::mount::MsFlags;
 use nix::sys::stat::makedev;
 use openssl::sha::sha256;
 use serde::Deserialize;
 
-use crate::config::{Image, digest_hex, image_ref};
+use crate::config::{Image, image_ref, parse_digest};
 use crate::system::Mounts;
 
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
@@ -48,7 +48,13 @@ struct Index {
 struct Descriptor {
     digest: String,
     #[serde(default)]
-    annotations: std::collections::BTreeMap<String, String>,
+    annotations: Annotations,
+}
+
+#[derive(Default, Deserialize)]
+struct Annotations {
+    #[serde(rename = "org.opencontainers.image.ref.name")]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -145,14 +151,15 @@ impl ImageSource {
     fn verify_local(&self, source: &Path, config: &Image) -> Result<Option<NonZeroU64>> {
         let expected = config
             .expected_digest
-            .as_deref()
             .context("image.expectedDigest is required for a local source")?;
-        let raw = raw_manifest(source, self.archive_name.as_deref())
+        let raw = raw_manifest(source, self.archive_name.as_deref(), expected)
             .with_context(|| format!("read image manifest from {}", source.display()))?;
-        let actual = hex::encode(sha256(&raw));
+        let actual = sha256(&raw);
         ensure!(
-            actual.eq_ignore_ascii_case(digest_hex(expected)?),
-            "image manifest digest mismatch: expected {expected}, got sha256:{actual}"
+            actual == expected,
+            "image manifest digest mismatch: expected sha256:{}, got sha256:{}",
+            hex::encode(expected),
+            hex::encode(actual)
         );
         Ok(estimated_install_bytes(source, &raw))
     }
@@ -272,7 +279,7 @@ fn read_entry(path: &Path, wanted: &Path) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-fn raw_manifest(source: &Path, name: Option<&str>) -> Result<Vec<u8>> {
+fn raw_manifest(source: &Path, name: Option<&str>, expected: [u8; 32]) -> Result<Vec<u8>> {
     if fs::metadata(source)?.is_dir() {
         return read_manifest(File::open(source.join("manifest.json"))?);
     }
@@ -284,27 +291,34 @@ fn raw_manifest(source: &Path, name: Option<&str>) -> Result<Vec<u8>> {
         return read_entry(source, Path::new("manifest.json"))?
             .context("archive has neither index.json nor manifest.json");
     };
-    let index: Index = serde_json::from_slice(&index).context("parse OCI index.json")?;
+    let path = manifest_path(&index, name, expected)?;
+    drop(index);
+    read_entry(source, &path)?.with_context(|| format!("missing {}", path.display()))
+}
+
+// Release the index and its descriptors before loading the manifest blob.
+fn manifest_path(index: &[u8], name: Option<&str>, expected: [u8; 32]) -> Result<PathBuf> {
+    let index: Index = serde_json::from_slice(index).context("parse OCI index.json")?;
     let manifest = match name {
         Some(name) => index
             .manifests
             .iter()
-            .find(|desc| {
-                desc.annotations
-                    .get("org.opencontainers.image.ref.name")
-                    .is_some_and(|value| value == name)
-            })
+            .find(|desc| desc.annotations.name.as_deref() == Some(name))
             .with_context(|| format!("OCI index has no image named {name:?}"))?,
         None => index
             .manifests
             .first()
             .context("OCI index has no manifests")?,
     };
-    let hex = digest_hex(&manifest.digest)?;
-    let path = Path::new("blobs/sha256").join(hex);
-    let data = read_entry(source, &path)?.with_context(|| format!("missing {}", path.display()))?;
-    if !hex.eq_ignore_ascii_case(&hex::encode(sha256(&data))) {
-        bail!("OCI manifest blob does not match index digest");
-    }
-    Ok(data)
+    ensure!(
+        parse_digest(&manifest.digest)? == expected,
+        "OCI index digest {} does not match expected sha256:{}",
+        manifest.digest,
+        hex::encode(expected)
+    );
+    let hex = manifest
+        .digest
+        .strip_prefix("sha256:")
+        .context("invalid OCI digest")?;
+    Ok(Path::new("blobs/sha256").join(hex))
 }

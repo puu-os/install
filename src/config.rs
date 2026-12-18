@@ -85,7 +85,8 @@ impl Default for Labels {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Image {
     pub(crate) target_img_ref: Option<String>,
-    pub(crate) expected_digest: Option<String>,
+    #[serde(deserialize_with = "expected_digest")]
+    pub(crate) expected_digest: Option<[u8; 32]>,
     pub(crate) source_label: Option<String>,
     pub(crate) source_mount: PathBuf,
 }
@@ -216,10 +217,6 @@ impl Config {
         normalize_optional(&mut self.image.target_img_ref);
         if let Some(reference) = &self.image.target_img_ref {
             image_ref(reference)?;
-        }
-        normalize_optional(&mut self.image.expected_digest);
-        if let Some(expected) = &self.image.expected_digest {
-            digest_hex(expected)?;
         }
         validate_hostname(&self.identity.hostname)?;
         single_line("identity.keymap", &self.identity.keymap)?;
@@ -424,9 +421,22 @@ pub(crate) fn image_ref(reference: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn digest_hex(digest: &str) -> Result<&str> {
-    digest
+fn expected_digest<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<[u8; 32]>, D::Error> {
+    let mut value = Option::<String>::deserialize(deserializer)?;
+    normalize_optional(&mut value);
+    value
+        .as_deref()
+        .map(parse_digest)
+        .transpose()
+        .map_err(D::Error::custom)
+}
+
+pub(crate) fn parse_digest(digest: &str) -> Result<[u8; 32]> {
+    use hex::FromHex;
+    let hex = digest
         .strip_prefix("sha256:")
-        .filter(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .context("expected a sha256: digest with 64 hexadecimal digits")
+        .context("expected a sha256: digest")?;
+    <[u8; 32]>::from_hex(hex).context("expected a sha256: digest with 64 hexadecimal digits")
 }
