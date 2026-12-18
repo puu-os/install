@@ -17,7 +17,7 @@ use cursive::views::{
 };
 use zeroize::Zeroizing;
 
-use crate::config::{Config, GIB, MIB, validate_hostname, validate_username};
+use crate::config::{Config, GIB, MIB, validate_hostname, validate_timezone, validate_username};
 
 use super::widgets::{ACCENT, Chrome, ERROR, Menu, SecretEdit, WARNING};
 use super::{Action, BootOption, Modal, Page, Wizard};
@@ -199,7 +199,7 @@ impl IdentityDraft {
 
 pub(super) struct Zones {
     entries: Arc<[(String, String)]>,
-    selected: String,
+    selected: usize,
     filter: String,
 }
 
@@ -221,33 +221,34 @@ impl Zones {
         );
         zones.sort_unstable();
         zones.dedup();
+        for zone in &zones {
+            validate_timezone(zone).context("invalid zoneinfo table entry")?;
+        }
+        let selected = zones
+            .binary_search(&current)
+            .map_err(|_| anyhow::anyhow!("configured zone missing"))?;
         Ok(Self {
             entries: zones
                 .into_iter()
                 .map(|zone| (zone.to_owned(), zone.to_ascii_lowercase()))
                 .collect(),
-            selected: current.to_owned(),
+            selected,
             filter: String::new(),
         })
     }
 
     fn view(&self) -> impl View + use<> {
-        let mut list = SelectView::new().on_submit(|root, _: &String| Action::Zone.post(root));
-        Self::filter(&mut list, &self.entries, &self.filter, &self.selected);
+        let mut list = SelectView::new().on_submit(|root, _: &usize| Action::Zone.post(root));
+        Self::filter(&mut list, &self.entries, &self.filter, self.selected);
         let count = list.len();
         let entries = Arc::clone(&self.entries);
-        let default = self.selected.clone();
+        let default = self.selected;
         let filter = EditView::new()
             .content(&self.filter)
             .on_edit(move |root, query, _| {
-                let selected = selection::<String>(root, ZONES);
-                let count = root.call_on_name(ZONES, |list: &mut SelectView<String>| {
-                    Self::filter(
-                        list,
-                        &entries,
-                        query,
-                        selected.as_deref().unwrap_or(&default),
-                    );
+                let selected = selection::<usize>(root, ZONES).map_or(default, |id| *id);
+                let count = root.call_on_name(ZONES, |list: &mut SelectView<usize>| {
+                    Self::filter(list, &entries, query, selected);
                     list.len()
                 });
                 if let Some(count) = count {
@@ -265,20 +266,20 @@ impl Zones {
     }
 
     fn filter(
-        list: &mut SelectView<String>,
+        list: &mut SelectView<usize>,
         entries: &[(String, String)],
         query: &str,
-        selected: &str,
+        selected: usize,
     ) {
         let query = query.to_ascii_lowercase();
         list.clear();
         let mut selected_index = 0;
-        for (zone, lowercase) in entries {
+        for (index, (zone, lowercase)) in entries.iter().enumerate() {
             if lowercase.contains(&query) {
-                if zone == selected {
+                if index == selected {
                     selected_index = list.len();
                 }
-                list.add_item(zone, zone.clone());
+                list.add_item(zone, index);
             }
         }
         if !list.is_empty() {
@@ -286,14 +287,15 @@ impl Zones {
         }
     }
 
-    pub(super) fn selected(&self, root: &mut Cursive) -> Option<String> {
-        selection::<String>(root, ZONES).map(|zone| (*zone).clone())
+    pub(super) fn selected(&self, root: &mut Cursive) -> Option<&str> {
+        let index = selection::<usize>(root, ZONES)?;
+        self.entries.get(*index).map(|(zone, _)| zone.as_str())
     }
 
     pub(super) fn save(&mut self, root: &mut Cursive) {
         self.filter = edit_value(root, FILTER);
-        if let Some(zone) = self.selected(root) {
-            self.selected = zone;
+        if let Some(index) = selection::<usize>(root, ZONES) {
+            self.selected = *index;
         }
     }
 

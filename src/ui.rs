@@ -395,7 +395,7 @@ impl<'a> Wizard<'a> {
             }
             Action::Zone if self.page == Page::Timezone => {
                 if let Some(zone) = self.zones.selected(root) {
-                    self.config.identity.timezone = zone;
+                    self.config.identity.timezone = zone.to_owned();
                     self.goto(root, Page::Options);
                 }
             }
