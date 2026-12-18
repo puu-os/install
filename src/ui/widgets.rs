@@ -232,7 +232,13 @@ impl SecretEdit {
         let len = self.value.len() - (end - start) + replacement.len();
         if start != end || len > self.value.capacity() {
             // Zero the old allocation instead of freeing it or leaving deleted bytes behind.
-            let mut value = Zeroizing::new(String::with_capacity(len));
+            let capacity = self.value.capacity();
+            let capacity = if len > capacity {
+                capacity.saturating_mul(2).max(32).max(len)
+            } else {
+                capacity
+            };
+            let mut value = Zeroizing::new(String::with_capacity(capacity));
             value.push_str(&self.value[..start]);
             value.push_str(replacement);
             value.push_str(&self.value[end..]);
@@ -241,6 +247,10 @@ impl SecretEdit {
             self.value.insert_str(start, replacement);
         }
         let cursor = start + replacement.len();
+        if cursor == self.value.len() {
+            self.cursor = cursor;
+            return;
+        }
         self.cursor = self
             .value
             .grapheme_indices(true)
