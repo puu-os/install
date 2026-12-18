@@ -255,11 +255,16 @@ fn read_entry(path: &Path, wanted: &Path) -> Result<Option<Vec<u8>>> {
     let mut archive = tar::Archive::new(File::open(path)?);
     for entry in archive.entries_with_seek()? {
         let entry = entry?;
-        if entry.path()?.components().eq(wanted.components()) {
+        let entry_path = entry.path()?;
+        if entry_path.strip_prefix(".").unwrap_or(&entry_path) == wanted {
             ensure!(
                 entry.header().entry_type().is_file(),
                 "archive entry {} is not a file",
                 wanted.display()
+            );
+            ensure!(
+                entry.size() <= MAX_MANIFEST,
+                "manifest exceeds {MAX_MANIFEST} bytes"
             );
             return read_manifest(entry).map(Some);
         }
