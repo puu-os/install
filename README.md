@@ -7,7 +7,7 @@
 
 ## Deployment configuration
 
-A deployment configuration must be provided either via `--config-path` or
+Provide a YAML file of at most 1 MiB via `--config-path` or
 `PUU_INSTALL_CONFIG`.
 
 This is the default configuration:

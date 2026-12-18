@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -167,9 +168,16 @@ impl Default for Homed {
 impl Config {
     pub(crate) fn load(path: &Path) -> Result<Self> {
         (|| -> Result<Self> {
-            let file = File::open(path)?;
-            let mut config =
-                serde_norway::from_reader::<_, Option<Self>>(file)?.unwrap_or_default();
+            const MAX_CONFIG: u64 = 1024 * 1024;
+            let mut data = Vec::new();
+            File::open(path)?
+                .take(MAX_CONFIG + 1)
+                .read_to_end(&mut data)?;
+            ensure!(
+                data.len() as u64 <= MAX_CONFIG,
+                "configuration exceeds {MAX_CONFIG} bytes"
+            );
+            let mut config = serde_norway::from_slice::<Option<Self>>(&data)?.unwrap_or_default();
             config.validate()?;
             Ok(config)
         })()
