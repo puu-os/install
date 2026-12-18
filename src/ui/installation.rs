@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use cursive::Cursive;
 use cursive::event::{Event, Key};
 use cursive::theme::{BaseColor, Color};
@@ -69,7 +69,7 @@ impl StepState {
 
 enum Gate {
     Checking,
-    Ready(Sender<bool>),
+    Ready(Sender<()>),
     Cancelled,
     Committed,
 }
@@ -77,7 +77,7 @@ enum Gate {
 enum Update {
     Step(Step),
     Fraction(u64),
-    Ready(Sender<bool>),
+    Ready(Sender<()>),
 }
 
 struct Reporter(Sender<Update>);
@@ -96,11 +96,9 @@ impl Observer for Reporter {
         self.0
             .send(Update::Ready(reply))
             .context("installer UI closed before writing to the disk")?;
-        ensure!(
-            decision.recv().unwrap_or(false),
-            "Installation cancelled before writing to the disk"
-        );
-        Ok(())
+        decision
+            .recv()
+            .context("Installation cancelled before writing to the disk")
     }
 }
 
@@ -260,7 +258,7 @@ impl Installation {
         }
     }
 
-    fn commit(&mut self) -> Option<Sender<bool>> {
+    fn commit(&mut self) -> Option<Sender<()>> {
         if matches!(self.gate, Gate::Ready(_))
             && let Gate::Ready(reply) = std::mem::replace(&mut self.gate, Gate::Committed)
         {
@@ -571,7 +569,7 @@ impl Wizard {
         {
             install.paint_status(root);
             root.refresh();
-            let _ = reply.send(true);
+            let _ = reply.send(());
         }
         if let Some(outcome) = outcome {
             self.close_modal(root);
