@@ -387,8 +387,10 @@ fn run_bootc_deploy(
                 Ok(free) => {
                     let used = u128::from(before.saturating_sub(free));
                     let percent = (used * 100 / u128::from(total.get())).min(98) as u64;
-                    peak = peak.max(percent);
-                    progress(peak);
+                    if percent > peak {
+                        peak = percent;
+                        progress(peak);
+                    }
                 }
                 Err(error) => {
                     log.line(&format!("Cannot estimate bootc progress: {error}"))?;

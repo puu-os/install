@@ -110,10 +110,11 @@ struct Worker {
 pub(super) struct Installation {
     worker: Option<Worker>,
     gate: Gate,
-    steps: Vec<(Step, StepState)>,
+    steps: [StepState; Step::ALL.len()],
+    status_changed: bool,
+    elapsed_secs: u64,
     current: Option<usize>,
     started: Instant,
-    ended: Option<Instant>,
     error: Option<String>,
     notice: Option<&'static str>,
     output: Option<Output>,
@@ -124,22 +125,17 @@ impl Installation {
         Self {
             worker: None,
             gate: Gate::Checking,
-            steps: Step::ALL
-                .into_iter()
-                .map(|step| {
-                    (
-                        step,
-                        if step.enabled(config, options) {
-                            StepState::Waiting
-                        } else {
-                            StepState::Skipped
-                        },
-                    )
-                })
-                .collect(),
+            steps: Step::ALL.map(|step| {
+                if step.enabled(config, options) {
+                    StepState::Waiting
+                } else {
+                    StepState::Skipped
+                }
+            }),
+            status_changed: false,
+            elapsed_secs: 0,
             current: None,
             started: Instant::now(),
-            ended: None,
             error: None,
             notice: None,
             output: None,
@@ -182,12 +178,14 @@ impl Installation {
         if self.can_cancel() {
             // Dropping a pending reply also denies permission to write.
             self.gate = Gate::Cancelled;
+            self.status_changed = true;
         }
     }
 
     pub(super) fn notify_committed(&mut self) {
         if matches!(self.gate, Gate::Committed) {
             self.notice = Some("The target drive can no longer be safely cancelled.");
+            self.status_changed = true;
         }
     }
 
@@ -197,19 +195,20 @@ impl Installation {
             .as_ref()
             .and_then(|worker| worker.updates.try_recv().ok())
         {
+            self.status_changed = true;
             match event {
                 Update::Step(step) => {
                     if let Some(current) = self.current {
-                        self.steps[current].1 = StepState::Done;
+                        self.steps[current] = StepState::Done;
                     }
-                    self.current = self.steps.iter().position(|(id, _)| *id == step);
+                    self.current = Step::ALL.iter().position(|&id| id == step);
                     if let Some(current) = self.current {
-                        self.steps[current].1 = StepState::Running(0);
+                        self.steps[current] = StepState::Running(0);
                     }
                 }
                 Update::Fraction(percent) => {
                     if let Some(current) = self.current {
-                        self.steps[current].1 = StepState::Running(percent.min(100));
+                        self.steps[current] = StepState::Running(percent.min(100));
                     }
                 }
                 Update::Ready(reply) if matches!(self.gate, Gate::Checking) => {
@@ -221,34 +220,33 @@ impl Installation {
     }
 
     fn poll(&mut self, root: &mut Cursive) -> Option<Outcome> {
-        self.updates();
-        let mut result = None;
-        if self
+        // Check before draining so the final step is always included before join.
+        let finished = self
             .worker
             .as_ref()
-            .is_some_and(|worker| worker.task.is_finished())
-        {
-            // Drain updates again; the final step may have been sent after the first drain.
-            self.updates();
-            if let Some(worker) = self.worker.take() {
-                result = Some(
-                    worker
-                        .task
-                        .join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("installation worker failed"))),
-                );
-            }
-        }
-        let outcome = result.map(|result| {
+            .is_some_and(|worker| worker.task.is_finished());
+        self.updates();
+        let outcome = self.worker.take_if(|_| finished).map(|worker| {
+            let result = worker
+                .task
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("installation worker failed")));
             if matches!(self.gate, Gate::Cancelled) {
-                self.ended = Some(Instant::now());
                 Outcome::Cancelled
             } else {
                 self.finish(result)
             }
         });
         self.refresh_output(root);
-        self.paint_status(root);
+        let elapsed = self.started.elapsed().as_secs();
+        if self.status_changed || elapsed != self.elapsed_secs {
+            self.elapsed_secs = elapsed;
+            self.paint_header(root);
+        }
+        if self.status_changed {
+            self.paint_status(root);
+            self.status_changed = false;
+        }
         outcome
     }
 
@@ -268,11 +266,11 @@ impl Installation {
     }
 
     fn finish(&mut self, result: Result<()>) -> Outcome {
-        self.ended = Some(Instant::now());
+        self.status_changed = true;
         self.notice = None;
         match result {
             Ok(()) => {
-                for (_, state) in &mut self.steps {
+                for state in &mut self.steps {
                     if !matches!(state, StepState::Skipped) {
                         *state = StepState::Done;
                     }
@@ -281,7 +279,7 @@ impl Installation {
             }
             Err(error) => {
                 if let Some(current) = self.current {
-                    self.steps[current].1 = StepState::Failed;
+                    self.steps[current] = StepState::Failed;
                 }
                 self.error = Some(terminal_text(&format!("{error:#}")));
                 Outcome::Failed
@@ -321,19 +319,16 @@ impl Installation {
     }
 
     pub(super) fn paint(&self, root: &mut Cursive) {
+        self.paint_header(root);
         self.paint_status(root);
         self.paint_output(root);
     }
 
-    fn paint_status(&self, root: &mut Cursive) {
-        let elapsed = self
-            .ended
-            .unwrap_or_else(Instant::now)
-            .duration_since(self.started)
-            .as_secs();
-        let current = self.current.map_or("Preparing installation", |index| {
-            self.steps[index].0.title()
-        });
+    fn paint_header(&self, root: &mut Cursive) {
+        let elapsed = self.elapsed_secs;
+        let current = self
+            .current
+            .map_or("Preparing installation", |index| Step::ALL[index].title());
         let index = self.current.map_or(0, |index| index + 1);
         root.call_on_name(HEADER, |label: &mut TextView| {
             label.set_content(format!(
@@ -343,6 +338,9 @@ impl Installation {
                 elapsed % 60
             ))
         });
+    }
+
+    fn paint_status(&self, root: &mut Cursive) {
         let (status, color) = if let Some(error) = &self.error {
             (
                 format!(
@@ -367,7 +365,7 @@ impl Installation {
         let mut total = 0;
         root.call_on_name(STEPS, |list: &mut SelectView<()>| {
             list.clear();
-            for (index, (step, state)) in self.steps.iter().enumerate() {
+            for (index, (step, state)) in Step::ALL.iter().zip(&self.steps).enumerate() {
                 list.add_item(state.styled(index + 1, step.title()), ());
                 let fraction = match state {
                     StepState::Skipped => continue,
