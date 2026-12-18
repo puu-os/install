@@ -392,13 +392,19 @@ impl Wizard {
                 self.scan.refresh();
                 self.render(root);
             }
-            Action::ChooseDisk(index)
-                if self.page == Page::Target
-                    && self.scan.disks.get(index).is_some_and(|disk| {
-                        disk.unavailable.is_none() && disk.size >= self.minimum
-                    }) =>
-            {
+            Action::ChooseDisk(index) if self.page == Page::Target => {
+                let Some(disk) = self.scan.disks.get(index) else {
+                    return Ok(None);
+                };
+                if disk.unavailable.is_some() || disk.size < self.minimum {
+                    return Ok(None);
+                }
                 self.target = Some(index);
+                if let Ok(plan) = &mut self.options.swap
+                    && disk.size < plan.required
+                {
+                    plan.enabled = false;
+                }
                 self.show_modal(root, Modal::Erase);
             }
             Action::Identity if self.page == Page::Identity => {
