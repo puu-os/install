@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) Opinsys Oy 2026
 
+use std::fmt::Write;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::num::NonZeroU64;
@@ -192,7 +193,7 @@ fn default_source(config: &Image, mounts: &mut Mounts) -> Result<Option<PathBuf>
         return Ok(None);
     }
     let device = Path::new("/dev/disk/by-label")
-        .join(udev_label(label))
+        .join(udev_label(label)?)
         .canonicalize()
         .with_context(|| format!("find filesystem labelled {label:?}"))?;
     let metadata = device
@@ -228,17 +229,16 @@ fn default_source(config: &Image, mounts: &mut Mounts) -> Result<Option<PathBuf>
     Ok(Some(path))
 }
 
-fn udev_label(label: &str) -> String {
-    label
-        .bytes()
-        .map(|byte| {
-            if byte.is_ascii_alphanumeric() || b"#+-.:=@_".contains(&byte) {
-                char::from(byte).to_string()
-            } else {
-                format!("\\x{byte:02x}")
-            }
-        })
-        .collect()
+fn udev_label(label: &str) -> Result<String> {
+    let mut encoded = String::with_capacity(label.len());
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() || b"#+-.:=@_".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            write!(encoded, "\\x{byte:02x}")?;
+        }
+    }
+    Ok(encoded)
 }
 
 fn read_manifest(reader: impl Read) -> Result<Vec<u8>> {
