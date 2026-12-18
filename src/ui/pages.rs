@@ -304,7 +304,7 @@ impl Zones {
     }
 }
 
-impl Wizard<'_> {
+impl Wizard {
     pub(super) fn render(&mut self, root: &mut Cursive) {
         root.pop_layer();
         match self.page {

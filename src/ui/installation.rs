@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -149,9 +150,9 @@ impl Installation {
 
     fn spawn(
         &mut self,
-        config: Config,
-        image: ImageSource,
-        token: Zeroizing<String>,
+        config: Arc<Config>,
+        image: Arc<ImageSource>,
+        token: Arc<Zeroizing<String>>,
         options: Options,
     ) -> Result<()> {
         let mut log = Log::open().context("open installation log")?;
@@ -504,7 +505,7 @@ impl Output {
     }
 }
 
-impl Wizard<'_> {
+impl Wizard {
     pub(super) fn start_install(&mut self, root: &mut Cursive) -> Result<()> {
         let disk = self.disk().context("no install target selected")?.clone();
         let swap = if self.options.hibernate {
@@ -516,14 +517,9 @@ impl Wizard<'_> {
         } else {
             0
         };
-        self.config
-            .identity
-            .hostname
-            .clone_from(&self.identity.hostname);
-        self.config
-            .identity
-            .locale
-            .clone_from(&self.identity.locale);
+        let identity = &mut Arc::make_mut(&mut self.config).identity;
+        identity.hostname.clone_from(&self.identity.hostname);
+        identity.locale.clone_from(&self.identity.locale);
         let options = Options {
             disk,
             swap,
@@ -535,9 +531,9 @@ impl Wizard<'_> {
         self.identity.clear_passwords();
         let mut install = Installation::new(&self.config, &options);
         let failed = match install.spawn(
-            self.config.clone(),
-            self.image.clone(),
-            self.token.clone(),
+            Arc::clone(&self.config),
+            Arc::clone(&self.image),
+            Arc::clone(&self.token),
             options,
         ) {
             Ok(()) => false,
@@ -584,7 +580,7 @@ impl Wizard<'_> {
                     self.installed_drive = self
                         .disk()
                         .map(|disk| terminal_text(&disk.path.to_string_lossy()));
-                    self.token = Zeroizing::default();
+                    self.token = Arc::default();
                     self.reboot_at = Some(Instant::now() + REBOOT_DELAY);
                     self.goto(root, Page::Reboot);
                 }

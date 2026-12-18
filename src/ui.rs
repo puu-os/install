@@ -179,10 +179,10 @@ impl BootOptions {
     }
 }
 
-struct Wizard<'a> {
-    config: Config,
-    image: &'a ImageSource,
-    token: Zeroizing<String>,
+struct Wizard {
+    config: Arc<Config>,
+    image: Arc<ImageSource>,
+    token: Arc<Zeroizing<String>>,
     page: Page,
     modal: Option<Modal>,
     scan: DiskScan,
@@ -198,7 +198,7 @@ struct Wizard<'a> {
 
 pub(crate) fn run(
     config: Config,
-    image: &ImageSource,
+    image: ImageSource,
     token: Zeroizing<String>,
     mounts: &mut Mounts,
 ) -> Result<()> {
@@ -237,15 +237,15 @@ pub(crate) fn run(
     }
 }
 
-impl<'a> Wizard<'a> {
-    fn new(config: Config, image: &'a ImageSource, token: Zeroizing<String>) -> Result<Self> {
+impl Wizard {
+    fn new(config: Config, image: ImageSource, token: Zeroizing<String>) -> Result<Self> {
         let minimum = config.minimum_bytes()?;
         let identity = IdentityDraft::new(&config);
         let zones = Zones::new(&config.identity.timezone)?;
         Ok(Self {
-            config,
-            image,
-            token,
+            config: Arc::new(config),
+            image: Arc::new(image),
+            token: Arc::new(token),
             page: Page::Welcome,
             modal: None,
             scan: DiskScan::default(),
@@ -395,7 +395,7 @@ impl<'a> Wizard<'a> {
             }
             Action::Zone if self.page == Page::Timezone => {
                 if let Some(zone) = self.zones.selected(root) {
-                    self.config.identity.timezone = zone.to_owned();
+                    Arc::make_mut(&mut self.config).identity.timezone = zone.to_owned();
                     self.goto(root, Page::Options);
                 }
             }
