@@ -427,11 +427,14 @@ fn sign_file(path: &Path, key: &Key) -> Result<()> {
         .get_mut(offsets.security_data_dir..offsets.after_security_data_dir)
         .context("invalid PE certificate directory")?;
     table.fill(0);
+    // Avoid doubling a kernel-sized buffer just for alignment and a signature.
     let start = bytes.len().next_multiple_of(8);
+    bytes.try_reserve_exact(start - bytes.len())?;
     bytes.resize(start, 0);
     let hash = digest(&*pe(&bytes)?)?;
     let signature = sign_digest(key, &hash)?;
     let entry_size = signature.len() + 8;
+    bytes.try_reserve_exact(entry_size.next_multiple_of(8))?;
     bytes.extend(u32::try_from(entry_size)?.to_le_bytes());
     bytes.extend(0x0200_u16.to_le_bytes());
     bytes.extend(2_u16.to_le_bytes());
