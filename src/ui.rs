@@ -365,8 +365,6 @@ impl Wizard {
             Action::Firmware => self.show_modal(root, Modal::Firmware),
             Action::Start => {
                 self.target = None;
-                self.installation = None;
-                self.identity.clear_passwords();
                 self.zones.reset_filter();
                 self.options = BootOptions::new(self.minimum);
                 self.scan.refresh();
@@ -458,6 +456,12 @@ impl Wizard {
             Page::Timezone => self.zones.save(root),
             Page::Options => self.options.focus = pages::option_focus(root),
             _ => (),
+        }
+        if self.page == Page::Install {
+            self.installation = None;
+        }
+        if page == Page::Welcome {
+            self.identity.clear_passwords();
         }
         self.page = page;
         self.render(root);
