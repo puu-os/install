@@ -482,7 +482,8 @@ impl Wizard {
                     terminal_text(&disk.model)
                 );
                 if let Some(ref reason) = reason {
-                    row.push_str(&format!(" — {reason}"));
+                    row.push_str(" — ");
+                    row.push_str(reason);
                 }
                 menu.add(row, reason.is_none().then_some(Action::ChooseDisk(index)));
             }
@@ -557,9 +558,7 @@ impl Wizard {
         let menu =
             OnEventView::new(menu.with_name(OPTIONS)).on_pre_event(Event::Char(' '), |root| {
                 if let Some(Action::Toggle(option)) = root
-                    .call_on_name(OPTIONS, |menu: &mut Menu<Action>| {
-                        menu.value().as_deref().copied().flatten()
-                    })
+                    .call_on_name(OPTIONS, |menu: &mut Menu<Action>| menu.value().copied())
                     .flatten()
                 {
                     Action::Toggle(option).post(root);

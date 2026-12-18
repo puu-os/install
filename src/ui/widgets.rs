@@ -139,8 +139,9 @@ impl<T: Send + Sync + 'static> Menu<T> {
         self.view.selected_id().filter(|index| self.enabled(*index))
     }
 
-    pub(super) fn value(&self) -> Option<std::sync::Arc<Option<T>>> {
-        self.view.selection()
+    pub(super) fn value(&self) -> Option<&T> {
+        let (_, item) = self.view.get_item(self.view.selected_id()?)?;
+        item.as_ref()
     }
 
     fn enabled(&self, index: usize) -> bool {
