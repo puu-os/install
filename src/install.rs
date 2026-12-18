@@ -746,11 +746,23 @@ fn checked_path(base: &Path, relative: &Path) -> Result<PathBuf> {
 }
 
 fn seed_store(log: &mut Log, root: &Path, seed: &Seed) -> Result<()> {
-    if let Some(source) = &seed.live_store
-        && source.is_dir()
-    {
-        let target = checked_path(&root.join("var"), seed.target.strip_prefix("/var")?)?;
-        return copy_tree(source, &target);
+    if let Some(source) = &seed.live_store {
+        match source.metadata() {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_dir(),
+                    "not a live store directory: {}",
+                    source.display()
+                );
+                let target =
+                    system::checked_dir(&root.join("var"), seed.target.strip_prefix("/var")?)?;
+                return copy_tree(source, &target);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", source.display()));
+            }
+        }
     }
     if let Some(manifest) = &seed.manifest_path {
         let manifest = checked_path(root, manifest.strip_prefix("/")?)?;
@@ -797,11 +809,17 @@ fn seed_store(log: &mut Log, root: &Path, seed: &Seed) -> Result<()> {
 }
 
 fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+    let source = source.canonicalize()?;
+    ensure!(
+        !target.starts_with(&source) && !source.starts_with(target),
+        "store source and target overlap"
+    );
     let mut hard_links = BTreeMap::new();
-    let mut directories = Vec::new();
-    for entry in WalkDir::new(source).follow_root_links(true) {
+    fs::create_dir_all(target)?;
+    let mut directories = vec![(target.to_owned(), source.metadata()?.permissions())];
+    for entry in WalkDir::new(&source).min_depth(1) {
         let entry = entry?;
-        let destination = target.join(entry.path().strip_prefix(source)?);
+        let destination = target.join(entry.path().strip_prefix(&source)?);
         let meta = entry.metadata()?;
         if meta.is_dir() {
             match fs::create_dir(&destination) {
@@ -820,10 +838,15 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
             directories.push((destination, meta.permissions()));
             continue;
         }
+        ensure!(
+            meta.is_symlink() || meta.is_file(),
+            "unsupported store entry {}",
+            entry.path().display()
+        );
         system::remove_file(&destination)?;
         if meta.is_symlink() {
             symlink(fs::read_link(entry.path())?, destination)?;
-        } else if meta.is_file() {
+        } else {
             if meta.nlink() > 1 {
                 match hard_links.entry((meta.dev(), meta.ino())) {
                     std::collections::btree_map::Entry::Occupied(first) => {
@@ -836,8 +859,6 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
                 }
             }
             fs::copy(entry.path(), destination)?;
-        } else {
-            anyhow::bail!("unsupported store entry {}", entry.path().display());
         }
     }
     for (path, permissions) in directories.into_iter().rev() {
