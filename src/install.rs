@@ -309,7 +309,7 @@ fn install_image(
         .args(["install", "to-filesystem"])
         .env("CONTAINERS_STORAGE_CONF", storage_config)
         .env("TMPDIR", VAR_TMP);
-    if let Some(source) = image.source.as_deref() {
+    if let Some(source) = image.source {
         command.args(["--source-imgref", source]);
     }
     command.args([

@@ -2,8 +2,8 @@
 // Copyright (C) Opinsys Oy 2026
 
 use std::fmt::Write;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, Read, Seek};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -20,14 +20,24 @@ use crate::system::Mounts;
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
 
 pub(crate) struct ImageSource {
-    pub(crate) path: Option<PathBuf>,
+    local: Option<LocalImage>,
     pub(crate) target: String,
     pub(crate) version: Option<String>,
-    archive_name: Option<String>,
+}
+
+struct LocalImage {
+    path: PathBuf,
+    reference: String,
+    format: LocalFormat,
+}
+
+enum LocalFormat {
+    Directory,
+    Archive(Option<String>),
 }
 
 pub(crate) struct VerifiedImage<'a> {
-    pub(crate) source: Option<String>,
+    pub(crate) source: Option<&'a str>,
     pub(crate) target: &'a str,
     pub(crate) estimated_bytes: Option<NonZeroU64>,
 }
@@ -78,10 +88,6 @@ impl ImageSource {
                 let path = path
                     .canonicalize()
                     .with_context(|| format!("find source image {}", path.display()))?;
-                ensure!(
-                    path.is_file() || path.is_dir(),
-                    "source image is not a regular file or directory"
-                );
                 Some(path)
             }
             None => default_source(config, mounts)?,
@@ -102,58 +108,69 @@ impl ImageSource {
         let target = sidecar.target_imgref.or_else(|| config.target_img_ref.clone())
             .context("no target image reference: set image.targetImgRef or target_imgref in image.manifest")?;
         image_ref(&target)?;
-        let archive_name = sidecar
-            .imgref
-            .map(|name| name.strip_prefix("oci:").unwrap_or(&name).to_owned())
-            .filter(|name| !name.is_empty());
-        let source = Self {
-            path,
+        let local = path
+            .map(|path| LocalImage::new(path, sidecar.imgref))
+            .transpose()?;
+        Ok(Self {
+            local,
             target,
             version: sidecar.version.filter(|v| !v.is_empty()),
-            archive_name,
-        };
-        source.reference()?;
-        Ok(source)
-    }
-
-    pub(crate) fn reference(&self) -> Result<Option<String>> {
-        self.path
-            .as_deref()
-            .map(|path| {
-                let path_text = path.to_str().context("source image path is not UTF-8")?;
-                let reference = if path.is_dir() {
-                    format!("dir:{path_text}")
-                } else if let Some(name) = &self.archive_name {
-                    format!("oci-archive:{path_text}:{name}")
-                } else {
-                    format!("oci-archive:{path_text}")
-                };
-                image_ref(&reference)?;
-                Ok(reference)
-            })
-            .transpose()
+        })
     }
 
     pub(crate) fn verify(&self, config: &Image) -> Result<VerifiedImage<'_>> {
         let estimated_bytes = self
-            .path
-            .as_deref()
-            .map(|source| self.verify_local(source, config))
+            .local
+            .as_ref()
+            .map(|source| source.verify(config))
             .transpose()?
             .flatten();
         Ok(VerifiedImage {
-            source: self.reference()?,
+            source: self.local.as_ref().map(|local| local.reference.as_str()),
             target: &self.target,
             estimated_bytes,
         })
     }
+}
 
-    fn verify_local(&self, source: &Path, config: &Image) -> Result<Option<NonZeroU64>> {
+impl LocalImage {
+    fn new(path: PathBuf, name: Option<String>) -> Result<Self> {
+        let path_text = path.to_str().context("source image path is not UTF-8")?;
+        let metadata = path.metadata()?;
+        let (reference, format) = if metadata.is_dir() {
+            (format!("dir:{path_text}"), LocalFormat::Directory)
+        } else {
+            ensure!(
+                metadata.is_file(),
+                "source image is not a regular file or directory"
+            );
+            let name = name
+                .map(|name| match name.strip_prefix("oci:") {
+                    Some(stripped) => stripped.to_owned(),
+                    None => name,
+                })
+                .filter(|name| !name.is_empty());
+            let reference = match &name {
+                Some(name) => format!("oci-archive:{path_text}:{name}"),
+                None => format!("oci-archive:{path_text}"),
+            };
+            (reference, LocalFormat::Archive(name))
+        };
+        image_ref(&reference)?;
+        Ok(Self {
+            path,
+            reference,
+            format,
+        })
+    }
+
+    fn verify(&self, config: &Image) -> Result<Option<NonZeroU64>> {
         let expected = config
             .expected_digest
             .context("image.expectedDigest is required for a local source")?;
-        let raw = raw_manifest(source, self.archive_name.as_deref(), expected)
-            .with_context(|| format!("read image manifest from {}", source.display()))?;
+        let (raw, archive_size) = self
+            .manifest(expected)
+            .with_context(|| format!("read image manifest from {}", self.path.display()))?;
         let actual = sha256(&raw);
         ensure!(
             actual == expected,
@@ -161,11 +178,30 @@ impl ImageSource {
             hex::encode(expected),
             hex::encode(actual)
         );
-        Ok(estimated_install_bytes(source, &raw))
+        Ok(estimated_install_bytes(archive_size, &raw))
+    }
+
+    fn manifest(&self, expected: [u8; 32]) -> Result<(Vec<u8>, u64)> {
+        match &self.format {
+            LocalFormat::Directory => {
+                let manifest = File::open(self.path.join("manifest.json"))?;
+                Ok((read_manifest(manifest)?, 0))
+            }
+            LocalFormat::Archive(name) => {
+                let mut file = File::open(&self.path)?;
+                let metadata = file.metadata()?;
+                ensure!(
+                    metadata.is_file(),
+                    "source archive is no longer a regular file"
+                );
+                let raw = archive_manifest(&mut file, name.as_deref(), expected)?;
+                Ok((raw, metadata.len()))
+            }
+        }
     }
 }
 
-fn estimated_install_bytes(source: &Path, raw: &[u8]) -> Option<NonZeroU64> {
+fn estimated_install_bytes(archive_size: u64, raw: &[u8]) -> Option<NonZeroU64> {
     let manifest: Manifest = serde_json::from_slice(raw).ok()?;
     let layers = manifest
         .layers
@@ -175,12 +211,6 @@ fn estimated_install_bytes(source: &Path, raw: &[u8]) -> Option<NonZeroU64> {
     if layers == 0 {
         return None;
     }
-    let metadata = source.metadata().ok()?;
-    let archive_size = if metadata.is_file() {
-        metadata.len()
-    } else {
-        0
-    };
     NonZeroU64::new(layers.checked_add(archive_size)?)
 }
 
@@ -258,8 +288,9 @@ fn read_manifest(reader: impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_entry(path: &Path, wanted: &Path) -> Result<Option<Vec<u8>>> {
-    let mut archive = tar::Archive::new(File::open(path)?);
+fn read_entry(file: &mut File, wanted: &Path) -> Result<Option<Vec<u8>>> {
+    file.rewind()?;
+    let mut archive = tar::Archive::new(file);
     for entry in archive.entries_with_seek()? {
         let entry = entry?;
         let entry_path = entry.path()?;
@@ -279,10 +310,7 @@ fn read_entry(path: &Path, wanted: &Path) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-fn raw_manifest(source: &Path, name: Option<&str>, expected: [u8; 32]) -> Result<Vec<u8>> {
-    if fs::metadata(source)?.is_dir() {
-        return read_manifest(File::open(source.join("manifest.json"))?);
-    }
+fn archive_manifest(source: &mut File, name: Option<&str>, expected: [u8; 32]) -> Result<Vec<u8>> {
     let Some(index) = read_entry(source, Path::new("index.json"))? else {
         ensure!(
             name.is_none(),
