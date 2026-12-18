@@ -127,13 +127,16 @@ fn number(path: &Path) -> Result<u64> {
         .with_context(|| format!("read numeric value from {}", path.display()))
 }
 
-fn identity(rdev: u64) -> Result<Identity> {
+fn sysfs_node(rdev: u64) -> Result<PathBuf> {
     let major = nix::sys::stat::major(rdev as libc::dev_t);
     let minor = nix::sys::stat::minor(rdev as libc::dev_t);
     let path = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
-    let sysfs = path
-        .canonicalize()
-        .with_context(|| format!("resolve {}", path.display()))?;
+    path.canonicalize()
+        .with_context(|| format!("resolve {}", path.display()))
+}
+
+fn identity(rdev: u64) -> Result<Identity> {
+    let sysfs = sysfs_node(rdev)?;
     ensure!(
         !sysfs.join("partition").try_exists()?,
         "device is a partition, not a whole drive"
@@ -321,7 +324,7 @@ impl Disk {
             home_id,
         };
         device.write_table(partitions)?;
-        layout.wait_for_devices()?;
+        layout.wait_for_devices(&self.identity)?;
         Ok(layout)
     }
 }
@@ -400,16 +403,31 @@ impl PartitionDevice {
 }
 
 impl Layout {
-    fn wait_for_devices(&self) -> Result<()> {
+    fn wait_for_devices(&self, disk: &Identity) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(30);
-        for part in [&self.esp, &self.root, &self.home]
+        let parts = [&self.esp, &self.root]
             .into_iter()
             .chain(self.swap.iter().map(|swap| &swap.path))
-        {
-            while !part
-                .metadata()
-                .is_ok_and(|meta| meta.file_type().is_block_device())
-            {
+            .chain([&self.home]);
+        for (index, part) in parts.enumerate() {
+            loop {
+                match part.symlink_metadata() {
+                    Ok(meta) => {
+                        let node = sysfs_node(meta.rdev())?;
+                        ensure!(
+                            meta.file_type().is_block_device()
+                                && node.parent() == Some(&disk.sysfs)
+                                && number(&node.join("partition"))? == index as u64 + 1,
+                            "unexpected partition device {}",
+                            part.display()
+                        );
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("inspect {}", part.display()));
+                    }
+                }
                 ensure!(
                     Instant::now() < until,
                     "partition device {} did not appear",
@@ -418,6 +436,10 @@ impl Layout {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        ensure!(
+            identity(disk.rdev)? == *disk,
+            "selected drive changed after partitioning"
+        );
         Ok(())
     }
 }
