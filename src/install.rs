@@ -264,7 +264,8 @@ pub(crate) fn run(
             MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
             Some("fmask=0177,dmask=0077"),
         )?;
-        let signed = crate::secure_boot::SignedEsp::sign(&deployment.join("var/lib/sbctl"), esp)?;
+        let key_store = system::checked_dir(deployment, Path::new("var/lib/sbctl"))?;
+        let signed = crate::secure_boot::SignedEsp::sign(&key_store, esp)?;
         Step::Enroll.start(&mut log, &mut observer)?;
         signed.enroll()?;
     }

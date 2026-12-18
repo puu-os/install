@@ -202,14 +202,19 @@ impl SignedEsp {
 
 fn load_keys(base: &Path) -> Result<([Key; 3], Uuid)> {
     fs::create_dir_all(base)?;
-    let keys_path = base.join("keys");
+    let keys_path = system::checked_dir(base, Path::new("keys"))?;
     let mut present = 0;
     for name in KEY_NAMES {
+        let dir = system::checked_dir(&keys_path, Path::new(name))?;
         for extension in ["key", "pem"] {
-            let path = keys_path.join(name).join(format!("{name}.{extension}"));
+            let path = dir.join(format!("{name}.{extension}"));
             match path.symlink_metadata() {
                 Ok(meta) => {
-                    ensure!(meta.is_file(), "not a regular key file: {}", path.display());
+                    ensure!(
+                        meta.is_file() && meta.len() <= 1024 * 1024,
+                        "invalid Secure Boot key file: {}",
+                        path.display()
+                    );
                     present += 1;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
