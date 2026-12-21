@@ -27,18 +27,20 @@ fn path(name: &str, guid: Uuid) -> PathBuf {
 
 pub(crate) fn read(name: &str, guid: Uuid) -> Result<Option<Vec<u8>>> {
     let path = path(name, guid);
-    let raw = match fs::read(&path) {
+    let mut raw = match fs::read(&path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     ensure!(raw.len() >= 4, "truncated firmware variable {name}");
-    Ok(Some(raw.into_iter().skip(4).collect()))
+    raw.drain(..4);
+    Ok(Some(raw))
 }
 
 pub(crate) fn write(name: &str, guid: Uuid, attributes: u32, payload: &[u8]) -> Result<()> {
     let path = path(name, guid);
-    let mut buffer = attributes.to_le_bytes().to_vec();
+    let mut buffer = Vec::with_capacity(4 + payload.len());
+    buffer.extend(attributes.to_le_bytes());
     buffer.extend_from_slice(payload);
     (|| {
         clear_immutable(name, guid)?;
