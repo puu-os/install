@@ -18,9 +18,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Gauge, Paragraph, Wrap};
 
-use zeroize::Zeroizing;
-
-use crate::config::Config;
+use crate::config::{Cluster, Config};
 use crate::image::ImageSource;
 use crate::install::{self, Observer, Options, Step};
 use crate::system::{Log, RUN};
@@ -117,12 +115,12 @@ pub(super) struct Installation {
 }
 
 impl Installation {
-    fn new(config: &Config, options: &Options) -> Self {
+    fn new(config: &Config, options: &Options, cluster: Option<&Cluster>) -> Self {
         Self {
             worker: None,
             gate: Gate::Checking,
             steps: Step::ALL.map(|step| {
-                if step.enabled(config, options) {
+                if step.enabled(config, options, cluster) {
                     StepState::Waiting
                 } else {
                     StepState::Skipped
@@ -142,7 +140,7 @@ impl Installation {
         &mut self,
         config: Arc<Config>,
         image: Arc<ImageSource>,
-        token: Arc<Zeroizing<String>>,
+        cluster: Option<Arc<Cluster>>,
         options: Options,
     ) -> Result<()> {
         let mut log = Log::open().context("open installation log")?;
@@ -152,7 +150,16 @@ impl Installation {
         let (send, updates) = mpsc::channel();
         let task = thread::Builder::new()
             .name("installation".into())
-            .spawn(move || install::run(&config, &image, &token, options, log, Reporter(send)))
+            .spawn(move || {
+                install::run(
+                    &config,
+                    &image,
+                    cluster.as_deref(),
+                    options,
+                    log,
+                    Reporter(send),
+                )
+            })
             .context("start installation worker")?;
         self.worker = Some(Worker { updates, task });
         Ok(())
@@ -543,11 +550,11 @@ impl Wizard {
             password: self.identity.password.take(),
         };
         self.identity.clear_passwords();
-        let mut install = Installation::new(&self.config, &options);
+        let mut install = Installation::new(&self.config, &options, self.cluster.as_deref());
         let failed = match install.spawn(
             Arc::clone(&self.config),
             Arc::clone(&self.image),
-            Arc::clone(&self.token),
+            self.cluster.clone(),
             options,
         ) {
             Ok(()) => false,
@@ -587,7 +594,7 @@ impl Wizard {
                 self.installed_drive = self
                     .disk()
                     .map(|disk| terminal_text(&disk.path.to_string_lossy()));
-                self.token = Arc::default();
+                self.cluster = None;
                 self.reboot_at = Some(Instant::now() + REBOOT_DELAY);
                 self.goto(Page::Reboot);
             }

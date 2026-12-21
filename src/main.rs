@@ -58,28 +58,12 @@ fn run(args: Args) -> Result<()> {
         .filter(|path| !path.as_os_str().is_empty())
         .context("no configuration file: pass --config-path or set PUU_INSTALL_CONFIG")?;
     let mut config = Config::load(&config_path)?;
-    if let Some(role) = args.k3s_role {
-        config.k3s.get_or_insert_default().role = role;
-    }
-    let token = args
-        .k3s_token_file
-        .as_deref()
-        .map(system::read_secret)
-        .transpose()?
-        .unwrap_or_default();
-    if let Some(k3s) = &config.k3s
-        && k3s.role == Role::Agent
-    {
-        ensure!(
-            k3s.server_url.is_some() && !token.is_empty(),
-            "k3s agent role requires k3s.serverUrl and --k3s-token-file"
-        );
-    }
+    let cluster = config.take_cluster(args.k3s_role, args.k3s_token_file.as_deref())?;
     system::private_mount_namespace()?;
     let mut source_mounts = system::Mounts::default();
     let source =
         image::ImageSource::discover(&config.image, args.source_image, &mut source_mounts)?;
-    ui::run(config, source, token, &mut source_mounts)
+    ui::run(config, source, cluster, &mut source_mounts)
 }
 
 fn dispatch() -> Result<()> {

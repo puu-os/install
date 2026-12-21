@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use path_clean::PathClean;
 use serde::{Deserialize, Deserializer, de::Error};
+use zeroize::Zeroizing;
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const GIB: u64 = 1024 * MIB;
@@ -22,7 +23,7 @@ pub(crate) struct Config {
     pub(crate) image: Image,
     pub(crate) identity: Identity,
     pub(crate) seeds: Vec<Seed>,
-    pub(crate) k3s: Option<K3s>,
+    k3s: Option<K3s>,
     pub(crate) homed: Homed,
     pub(crate) kernel_args: Vec<String>,
     pub(crate) serial_console: BTreeMap<String, String>,
@@ -142,10 +143,21 @@ pub(crate) enum Role {
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct K3s {
-    pub(crate) role: Role,
-    pub(crate) server_url: Option<String>,
-    pub(crate) node_name: Option<String>,
+struct K3s {
+    role: Role,
+    server_url: Option<String>,
+    node_name: Option<String>,
+}
+
+pub(crate) enum Cluster {
+    Server {
+        node_name: String,
+    },
+    Agent {
+        server_url: String,
+        token: Zeroizing<String>,
+        node_name: Option<String>,
+    },
 }
 
 #[derive(Clone, Deserialize)]
@@ -185,6 +197,34 @@ impl Config {
         .with_context(|| format!("read configuration {}", path.display()))
     }
 
+    pub(crate) fn take_cluster(
+        &mut self,
+        role: Option<Role>,
+        token_file: Option<&Path>,
+    ) -> Result<Option<Cluster>> {
+        if let Some(role) = role {
+            self.k3s.get_or_insert_default().role = role;
+        }
+        let token = token_file.map(crate::system::read_secret).transpose()?;
+        let Some(K3s {
+            role,
+            server_url,
+            node_name,
+        }) = self.k3s.take()
+        else {
+            return Ok(None);
+        };
+        match role {
+            Role::Server => Ok(node_name.map(|node_name| Cluster::Server { node_name })),
+            Role::Agent => Ok(Some(Cluster::Agent {
+                server_url: server_url.context("k3s agent role requires k3s.serverUrl")?,
+                token: token
+                    .filter(|token| !token.is_empty())
+                    .context("k3s agent role requires a nonempty --k3s-token-file")?,
+                node_name,
+            })),
+        }
+    }
     pub(crate) fn minimum_bytes(&self) -> Result<u64> {
         let sizes = &self.partitions;
         sizes

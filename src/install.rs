@@ -21,7 +21,7 @@ use serde::Serialize;
 use walkdir::WalkDir;
 use zeroize::Zeroizing;
 
-use crate::config::{Config, K3s, Role, Seed};
+use crate::config::{Cluster, Config, Seed};
 use crate::crypto;
 use crate::disk::Disk;
 use crate::firmware;
@@ -118,11 +118,16 @@ impl Step {
         }
     }
 
-    pub(crate) fn enabled(self, config: &Config, options: &Options) -> bool {
+    pub(crate) fn enabled(
+        self,
+        config: &Config,
+        options: &Options,
+        cluster: Option<&Cluster>,
+    ) -> bool {
         match self {
             Self::SetupMode | Self::Sign | Self::Enroll => options.secure_boot,
             Self::FormatSwap => options.swap.is_some(),
-            Self::K3s => config.k3s.is_some(),
+            Self::K3s => cluster.is_some(),
             Self::Seed => !config.seeds.is_empty(),
             _ => true,
         }
@@ -152,7 +157,7 @@ pub(crate) trait Observer {
 pub(crate) fn run(
     config: &Config,
     image: &ImageSource,
-    token: &str,
+    cluster: Option<&Cluster>,
     options: Options,
     mut log: Log,
     mut observer: impl Observer,
@@ -237,9 +242,9 @@ pub(crate) fn run(
     configure_mounts(&etc, layout.esp_id, layout.home_id, swap_id)?;
     Step::Firstboot.start(&mut log, &mut observer)?;
     firstboot(deployment, config)?;
-    if let Some(cluster) = &config.k3s {
+    if let Some(cluster) = cluster {
         Step::K3s.start(&mut log, &mut observer)?;
-        stage_k3s(deployment, cluster, token)?;
+        stage_k3s(deployment, cluster)?;
     }
     Step::Homed.start(&mut log, &mut observer)?;
     stage_homed(deployment, config, &options)?;
@@ -635,20 +640,15 @@ fn stage_homed(deployment: &Path, config: &Config, options: &Options) -> Result<
     })
 }
 
-fn stage_k3s(deployment: &Path, config: &K3s, token: &str) -> Result<()> {
-    if config.role == Role::Server && config.node_name.is_none() {
-        return Ok(());
-    }
+fn stage_k3s(deployment: &Path, config: &Cluster) -> Result<()> {
     let defaults = checked_path(
         &deployment.join("usr"),
         Path::new("lib/systemd/system/k3s.service.env"),
     )?;
+    let metadata = defaults.symlink_metadata()?;
+    ensure!(metadata.is_file(), "expected regular k3s image defaults");
     ensure!(
-        defaults.symlink_metadata()?.is_file(),
-        "expected regular k3s image defaults"
-    );
-    ensure!(
-        defaults.metadata()?.len() <= 1024 * 1024,
+        metadata.len() <= 1024 * 1024,
         "k3s image defaults are too large"
     );
     let defaults = fs::read_to_string(defaults)?;
@@ -670,34 +670,36 @@ fn stage_k3s(deployment: &Path, config: &K3s, token: &str) -> Result<()> {
         Err(error) => return Err(error).context("inspect existing k3s environment"),
     };
     system::write_file(&cluster, 0o600, |out| {
-        if config.role == Role::Server {
-            out.write_all(defaults.as_bytes())?;
-            if !defaults.is_empty() && !defaults.ends_with('\n') {
-                writeln!(out)?;
+        let node_name = match config {
+            Cluster::Server { node_name } => {
+                out.write_all(defaults.as_bytes())?;
+                if !defaults.is_empty() && !defaults.ends_with('\n') {
+                    writeln!(out)?;
+                }
+                Some(node_name.as_str())
             }
-        } else {
-            let path = defaults
-                .lines()
-                .filter_map(|line| line.trim_start().strip_prefix("PATH="))
-                .next_back()
-                .context("k3s image defaults require PATH")?;
-            ensure!(
-                !path.trim().is_empty() && !path.contains('\0'),
-                "invalid k3s PATH"
-            );
-            writeln!(out, "PATH={path}")?;
-            write_assignment(out, "K3S_EXEC", "agent")?;
-            write_assignment(
-                out,
-                "K3S_URL",
-                config
-                    .server_url
-                    .as_deref()
-                    .context("missing k3s server URL")?,
-            )?;
-            write_assignment(out, "K3S_TOKEN", token)?;
-        }
-        if let Some(name) = &config.node_name {
+            Cluster::Agent {
+                server_url,
+                token,
+                node_name,
+            } => {
+                let path = defaults
+                    .lines()
+                    .rev()
+                    .find_map(|line| line.trim_start().strip_prefix("PATH="))
+                    .context("k3s image defaults require PATH")?;
+                ensure!(
+                    !path.trim().is_empty() && !path.contains('\0'),
+                    "invalid k3s PATH"
+                );
+                writeln!(out, "PATH={path}")?;
+                write_assignment(out, "K3S_EXEC", "agent")?;
+                write_assignment(out, "K3S_URL", server_url)?;
+                write_assignment(out, "K3S_TOKEN", token)?;
+                node_name.as_deref()
+            }
+        };
+        if let Some(name) = node_name {
             write_assignment(out, "K3S_NODE_NAME", name)?;
         }
         Ok(())

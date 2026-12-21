@@ -30,9 +30,7 @@ use ratatui::layout::Rect;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::{SigId, low_level::unregister};
 
-use zeroize::Zeroizing;
-
-use crate::config::Config;
+use crate::config::{Cluster, Config};
 use crate::disk::{self, Disk};
 use crate::image::ImageSource;
 use crate::{firmware, system::Mounts};
@@ -199,7 +197,7 @@ impl BootOptions {
 struct Wizard {
     config: Arc<Config>,
     image: Arc<ImageSource>,
-    token: Arc<Zeroizing<String>>,
+    cluster: Option<Arc<Cluster>>,
     page: Page,
     modal: Option<Modal>,
     modal_confirm: bool,
@@ -218,10 +216,10 @@ struct Wizard {
 pub(crate) fn run(
     config: Config,
     image: ImageSource,
-    token: Zeroizing<String>,
+    cluster: Option<Cluster>,
     mounts: &mut Mounts,
 ) -> Result<()> {
-    let mut wizard = Wizard::new(config, image, token)?;
+    let mut wizard = Wizard::new(config, image, cluster)?;
     loop {
         let exit = wizard.interact()?;
         match exit {
@@ -257,7 +255,7 @@ pub(crate) fn run(
 }
 
 impl Wizard {
-    fn new(config: Config, image: ImageSource, token: Zeroizing<String>) -> Result<Self> {
+    fn new(config: Config, image: ImageSource, cluster: Option<Cluster>) -> Result<Self> {
         let minimum = config.minimum_bytes()?;
         let identity = IdentityDraft::new(&config);
         let zones = Zones::new(&config.identity.timezone)?;
@@ -265,7 +263,7 @@ impl Wizard {
         Ok(Self {
             config: Arc::new(config),
             image: Arc::new(image),
-            token: Arc::new(token),
+            cluster: cluster.map(Arc::new),
             page: Page::Welcome,
             modal: None,
             modal_confirm: false,
