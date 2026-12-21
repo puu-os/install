@@ -65,6 +65,7 @@ enum Action {
     Confirm,
     Identity,
     Zone,
+    ChooseRootFs(RootFs),
     Toggle(BootOption),
     Review,
     Install,
@@ -74,7 +75,6 @@ enum Action {
 
 #[derive(Clone, Copy)]
 enum BootOption {
-    RootFs,
     SecureBoot,
     Hibernate,
 }
@@ -149,7 +149,7 @@ struct SwapPlan {
 }
 
 struct BootOptions {
-    root_fs: RootFs,
+    root_fs: Option<RootFs>,
     firmware: Result<Option<bool>>,
     swap: Result<SwapPlan>,
     enroll: bool,
@@ -157,7 +157,7 @@ struct BootOptions {
 }
 
 impl BootOptions {
-    fn new(minimum: u64, root_fs: RootFs) -> Self {
+    fn new(minimum: u64, root_fs: Option<RootFs>) -> Self {
         let firmware = firmware::setup_mode();
         let enroll = matches!(firmware, Ok(Some(true)));
         let swap = disk::swap_bytes().and_then(|bytes| {
@@ -485,8 +485,10 @@ impl Wizard {
                     self.goto(Page::Options);
                 }
             }
+            Action::ChooseRootFs(root_fs) if self.page == Page::Options => {
+                self.options.root_fs = Some(root_fs);
+            }
             Action::Toggle(option) if self.page == Page::Options => match option {
-                BootOption::RootFs => self.options.root_fs = self.options.root_fs.other(),
                 BootOption::SecureBoot if self.options.setup_mode() => {
                     self.options.enroll = !self.options.enroll
                 }
@@ -500,7 +502,9 @@ impl Wizard {
                 }
                 _ => (),
             },
-            Action::Review if self.page == Page::Options => self.goto(Page::Review),
+            Action::Review if self.page == Page::Options && self.options.root_fs.is_some() => {
+                self.goto(Page::Review);
+            }
             Action::Install if self.page == Page::Review => self.start_install()?,
             Action::InstallDone if self.page == Page::Install && !self.installation_running() => {
                 self.goto(Page::Welcome);

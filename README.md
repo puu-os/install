@@ -72,13 +72,12 @@ without an external source continues to use the container's own image.
 ### Review and confirm
 
 Select the drive and confirm its path. Enter the first user's details and
-choose the time zone. In System Options, use Space to choose ext4 or XFS,
-toggle other options, and Enter to review. The review shows the filesystem
-and whether the home will be encrypted. Press Esc to go back. Selecting
-**Start installation** on the review screen starts preflight. Esc can still
-prevent writes until the installer begins partitioning. Secure Boot key
-enrollment requires firmware Setup Mode. Hibernation reserves disk swap
-instead of using zram and may be unavailable on smaller drives.
+choose the time zone. In System Options, select ext4 or XFS, toggle any other
+options, then continue to review. Press Esc to go back. Selecting **Start
+installation** on the review screen starts preflight. Esc can still prevent
+writes until the installer begins partitioning. Secure Boot key enrollment
+requires firmware Setup Mode. Hibernation reserves disk swap instead of using
+zram and may be unavailable on smaller drives.
 
 Page Up and Page Down scroll the recent output. Left and Right scroll long
 lines. The full log is at `/run/puu-install/install.log` on the host. Copy it
@@ -96,7 +95,7 @@ branding:
 partitions:
   efi: 512M
   rootMin: 64G
-  rootFs: ext4
+  rootFs: null
 labels:
   root: root
   swap: swap
@@ -124,7 +123,8 @@ serialConsole: {}
   binary units. Partition 1 is the FAT32 EFI System Partition (`/boot`),
   partition 2 is root, and partition 3 is swap if hibernation is enabled. Root
   takes the remaining space and includes `/var/home`, where the image's
-  `/home` points. `partitions.rootFs` sets the initial choice.
+  `/home` points. Set `partitions.rootFs` to `ext4` or `xfs` to preselect it.
+  If omitted or set to `null`, neither filesystem is preselected.
 - Remove a legacy `partitions.home` size or set it to `null` to opt in to the
   unified layout. Non-null values are rejected before disk writes. The old
   `labels.home` key is accepted for compatibility but no longer used.

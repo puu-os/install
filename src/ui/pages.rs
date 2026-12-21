@@ -14,7 +14,9 @@ use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use crate::config::{Config, GIB, MIB, validate_hostname, validate_timezone, validate_username};
+use crate::config::{
+    Config, GIB, MIB, RootFs, validate_hostname, validate_timezone, validate_username,
+};
 
 use super::installation::LogMotion;
 use super::widgets::{self, ACCENT, ERROR, Editor, HIGHLIGHT, MUTED, WARNING};
@@ -365,7 +367,10 @@ impl Wizard {
                         menu[widgets::selection(self.options.focus, menu.len(), available)?].1?;
                     match (enter, action) {
                         (true, Action::Toggle(_)) => Some(Action::Review),
-                        (true, action) | (false, action @ Action::Toggle(_)) => Some(action),
+                        (true, action)
+                        | (false, action @ (Action::ChooseRootFs(_) | Action::Toggle(_))) => {
+                            Some(action)
+                        }
                         _ => None,
                     }
                 } else {
@@ -426,7 +431,7 @@ impl Wizard {
             ),
             Page::Options => (
                 "System Options".into(),
-                "Up/Down move   Space toggle   Enter select   Esc back",
+                "Up/Down move   Space set option   Enter select   Esc back",
                 Some(3),
             ),
             Page::Review => (
@@ -591,17 +596,19 @@ impl Wizard {
             Ok(plan) => format!(" (needs {} disk)", size(plan.required)),
             Err(_) => " (unavailable)".into(),
         };
-        let mut rows = vec![
-            (
+        let mut rows = Vec::new();
+        for root_fs in [RootFs::Ext4, RootFs::Xfs] {
+            rows.push((
                 format!(
-                    "Root: {} ({}) — switch to {}",
-                    options.root_fs.name(),
-                    options.root_fs.home_storage().description(),
-                    options.root_fs.other().name(),
+                    "[{}] Root: {}",
+                    check(options.root_fs == Some(root_fs)),
+                    root_fs.name()
                 )
                 .into(),
-                Some(Action::Toggle(BootOption::RootFs)),
-            ),
+                Some(Action::ChooseRootFs(root_fs)),
+            ));
+        }
+        rows.extend([
             (
                 format!(
                     "[{}] Secure Boot — enroll firmware keys{}",
@@ -625,8 +632,11 @@ impl Wizard {
                 .into(),
                 fits.then_some(Action::Toggle(BootOption::Hibernate)),
             ),
-            ("Continue — proceed to review".into(), Some(Action::Review)),
-        ];
+            (
+                "Continue — proceed to review".into(),
+                options.root_fs.is_some().then_some(Action::Review),
+            ),
+        ]);
         if !options.setup_mode() {
             rows.push(("Reboot to firmware settings".into(), Some(Action::Firmware)));
         }
@@ -683,7 +693,6 @@ impl Wizard {
                 .fg(WARNING),
             row(area, 0),
         );
-        let root_fs = self.options.root_fs;
         let identity = &self.config.identity;
         let hibernate = self.options.selected_swap().map_or_else(
             || "Disabled (zram)".into(),
@@ -705,8 +714,10 @@ impl Wizard {
         for (index, (name, value)) in [
             ("Target disk", target.as_str()),
             ("Disk model", &model),
-            ("Root filesystem", root_fs.name()),
-            ("Home (/var/home)", root_fs.home_storage().description()),
+            (
+                "Root filesystem",
+                self.options.root_fs.map_or("—", RootFs::name),
+            ),
             ("Hostname", self.identity.hostname.value().trim()),
             ("User name", self.identity.username.value().trim()),
             ("Shell", self.identity.shell),

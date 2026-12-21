@@ -537,13 +537,17 @@ impl Output {
 impl Wizard {
     pub(super) fn start_install(&mut self) -> Result<()> {
         let disk = self.disk().context("no install target selected")?.clone();
+        let root_fs = self
+            .options
+            .root_fs
+            .context("no root filesystem selected")?;
         let swap = self.options.selected_swap();
         let identity = &mut Arc::make_mut(&mut self.config).identity;
         identity.hostname = self.identity.hostname.value().trim().to_owned();
         identity.locale = self.identity.locale().to_owned();
         let options = Options {
             disk,
-            root_fs: self.options.root_fs,
+            root_fs,
             swap,
             secure_boot: self.options.enroll,
             username: self.identity.username.value().trim().to_owned(),

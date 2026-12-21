@@ -52,7 +52,7 @@ impl Default for Branding {
 pub(crate) struct Partitions {
     pub(crate) efi: PartitionSize,
     pub(crate) root_min: PartitionSize,
-    pub(crate) root_fs: RootFs,
+    pub(crate) root_fs: Option<RootFs>,
     #[serde(rename = "home", deserialize_with = "legacy_home")]
     _legacy_home: (),
 }
@@ -72,13 +72,6 @@ impl RootFs {
         }
     }
 
-    pub(crate) const fn other(self) -> Self {
-        match self {
-            Self::Ext4 => Self::Xfs,
-            Self::Xfs => Self::Ext4,
-        }
-    }
-
     pub(crate) const fn home_storage(self) -> HomeStorage {
         match self {
             Self::Ext4 => HomeStorage::Fscrypt,
@@ -92,15 +85,6 @@ impl RootFs {
 pub(crate) enum HomeStorage {
     Fscrypt,
     Directory,
-}
-
-impl HomeStorage {
-    pub(crate) const fn description(self) -> &'static str {
-        match self {
-            Self::Fscrypt => "fscrypt v2 encrypted home",
-            Self::Directory => "unencrypted directory home",
-        }
-    }
 }
 
 fn legacy_home<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
@@ -117,7 +101,7 @@ impl Default for Partitions {
         Self {
             efi: PartitionSize(const { NonZeroU64::new(512 * MIB).unwrap() }),
             root_min: PartitionSize(const { NonZeroU64::new(64 * GIB).unwrap() }),
-            root_fs: RootFs::Ext4,
+            root_fs: None,
             _legacy_home: (),
         }
     }
