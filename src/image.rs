@@ -118,6 +118,10 @@ impl ImageSource {
         })
     }
 
+    pub(crate) fn local_path(&self) -> Option<&Path> {
+        self.local.as_ref().map(|image| image.path.as_path())
+    }
+
     pub(crate) fn verify(&self, config: &Image) -> Result<VerifiedImage<'_>> {
         let estimated_bytes = self
             .local

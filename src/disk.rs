@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) Opinsys Oy 2026
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
@@ -80,7 +80,8 @@ pub(crate) struct DataPartition {
     pub(crate) fs_uuid: Uuid,
 }
 
-pub(crate) fn list() -> Result<Vec<Disk>> {
+pub(crate) fn list(source: Option<&Path>) -> Result<Vec<Disk>> {
+    let protected = protected_disks(source)?;
     let mut disks = Vec::new();
     for entry in fs::read_dir("/sys/block").context("list Linux block devices")? {
         let entry = entry?;
@@ -108,7 +109,7 @@ pub(crate) fn list() -> Result<Vec<Disk>> {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| name.into());
-        let unavailable = available(&path, &identity)
+        let unavailable = available(&path, &identity, &protected)
             .err()
             .map(|error| error.to_string());
         disks.push(Disk {
@@ -137,6 +138,94 @@ fn sysfs_node(rdev: u64) -> Result<PathBuf> {
         .with_context(|| format!("resolve {}", path.display()))
 }
 
+fn protected_disks(source: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
+    let mut disks = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for path in [
+        "/",
+        "/sysroot",
+        "/boot",
+        "/run/initramfs/live",
+        "/run/initramfs/livedev",
+    ]
+    .map(Path::new)
+    {
+        match path.metadata() {
+            Ok(meta) => {
+                let device = if meta.file_type().is_block_device() {
+                    meta.rdev()
+                } else {
+                    meta.dev()
+                };
+                protect_device(device, &mut disks, &mut seen)
+                    .with_context(|| format!("identify the drive backing {}", path.display()))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+        }
+    }
+    if let Some(path) = source {
+        let meta = path
+            .metadata()
+            .with_context(|| format!("inspect source {}", path.display()))?;
+        protect_device(meta.dev(), &mut disks, &mut seen)
+            .with_context(|| format!("identify the drive backing {}", path.display()))?;
+    }
+    Ok(disks)
+}
+
+fn protect_device(
+    rdev: u64,
+    disks: &mut BTreeSet<PathBuf>,
+    seen: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    // Virtual mounts such as tmpfs and overlay have no block device. On a bootc
+    // host the physical root is also mounted at /sysroot.
+    if nix::sys::stat::major(rdev) != 0 {
+        protect_node(sysfs_node(rdev)?, disks, seen)?;
+    }
+    Ok(())
+}
+
+fn protect_node(
+    node: PathBuf,
+    disks: &mut BTreeSet<PathBuf>,
+    seen: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    if !seen.insert(node.clone()) {
+        return Ok(());
+    }
+    if node.join("partition").try_exists()? {
+        return protect_node(
+            node.parent().context("missing parent disk")?.to_owned(),
+            disks,
+            seen,
+        );
+    }
+    let backing = node.join("loop/backing_file");
+    match fs::read_to_string(&backing) {
+        Ok(path) => {
+            let path = Path::new(path.strip_suffix('\n').unwrap_or(&path));
+            let meta = path
+                .metadata()
+                .with_context(|| format!("inspect loop backing file {}", path.display()))?;
+            let device = if meta.file_type().is_block_device() {
+                meta.rdev()
+            } else {
+                meta.dev()
+            };
+            return protect_device(device, disks, seen);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error).with_context(|| format!("read {}", backing.display())),
+    }
+    for entry in fs::read_dir(node.join("slaves"))? {
+        protect_node(entry?.path().canonicalize()?, disks, seen)?;
+    }
+    disks.insert(node);
+    Ok(())
+}
+
 fn identity(rdev: u64) -> Result<Identity> {
     let sysfs = sysfs_node(rdev)?;
     ensure!(
@@ -151,7 +240,11 @@ fn identity(rdev: u64) -> Result<Identity> {
     })
 }
 
-fn available(path: &Path, identity: &Identity) -> Result<()> {
+fn available(path: &Path, identity: &Identity, protected: &BTreeSet<PathBuf>) -> Result<()> {
+    ensure!(
+        !protected.contains(&identity.sysfs),
+        "backs the running system or source image"
+    );
     ensure!(number(&identity.sysfs.join("ro"))? == 0, "read-only drive");
     let mut nodes = vec![identity.sysfs.clone()];
     for entry in fs::read_dir(&identity.sysfs)? {
@@ -206,9 +299,14 @@ pub(crate) fn swap_bytes() -> Result<NonZeroU64> {
 }
 
 impl Disk {
-    pub(crate) fn partition(&self, config: &Config, swap: Option<NonZeroU64>) -> Result<Layout> {
+    pub(crate) fn partition(
+        &self,
+        config: &Config,
+        swap: Option<NonZeroU64>,
+        source: Option<&Path>,
+    ) -> Result<Layout> {
         let swap_bytes = swap.map_or(0, NonZeroU64::get);
-        let device = PartitionDevice::open(self)?;
+        let device = PartitionDevice::open(self, source)?;
         let bytes = self.size;
         let sector = u64::from(device.block_size);
         let minimum = config
@@ -311,8 +409,8 @@ struct PartitionDevice {
 }
 
 impl PartitionDevice {
-    fn open(disk: &Disk) -> Result<Self> {
-        available(&disk.path, &disk.identity)?;
+    fn open(disk: &Disk, source: Option<&Path>) -> Result<Self> {
+        available(&disk.path, &disk.identity, &protected_disks(source)?)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)

@@ -198,7 +198,9 @@ pub(crate) fn run(
     let esp_volume_id = hex::encode(crypto::random::<4>()?);
     observer.commit()?;
     Step::Partition.start(&mut log, &mut observer)?;
-    let layout = options.disk.partition(config, options.swap)?;
+    let layout = options
+        .disk
+        .partition(config, options.swap, image.local_path())?;
     Step::FormatEfi.start(&mut log, &mut observer)?;
     log.run(
         Command::new(mkfs_fat)

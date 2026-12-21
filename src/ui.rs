@@ -104,13 +104,14 @@ struct DiskScan {
 }
 
 impl DiskScan {
-    fn refresh(&mut self) {
+    fn refresh(&mut self, image: &Arc<ImageSource>) {
         if self.worker.is_none() {
             self.disks.clear();
             self.error = None;
+            let image = Arc::clone(image);
             match thread::Builder::new()
                 .name("disk-scan".into())
-                .spawn(disk::list)
+                .spawn(move || disk::list(image.local_path()))
             {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => self.error = Some(error.to_string()),
@@ -451,13 +452,13 @@ impl Wizard {
                 self.target = None;
                 self.zones.reset_filter();
                 self.options = BootOptions::new(self.minimum, self.config.partitions.root_fs);
-                self.scan.refresh();
+                self.scan.refresh(&self.image);
                 self.goto(Page::Target);
             }
             Action::Refresh if self.page == Page::Target => {
                 self.target = None;
                 self.cursor = 0;
-                self.scan.refresh();
+                self.scan.refresh(&self.image);
             }
             Action::ChooseDisk(index) if self.page == Page::Target => {
                 let Some(disk) = self.scan.disks.get(index) else {
