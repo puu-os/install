@@ -543,6 +543,7 @@ impl Wizard {
         identity.locale = self.identity.locale().to_owned();
         let options = Options {
             disk,
+            root_fs: self.options.root_fs,
             swap,
             secure_boot: self.options.enroll,
             username: self.identity.username.value().trim().to_owned(),

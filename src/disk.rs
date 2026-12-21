@@ -63,19 +63,21 @@ impl Identity {
 }
 
 pub(crate) struct Layout {
-    pub(crate) esp: PathBuf,
-    pub(crate) root: PathBuf,
-    pub(crate) home: PathBuf,
-    pub(crate) swap: Option<SwapPartition>,
-    pub(crate) esp_id: Uuid,
-    pub(crate) esp_start: u64,
-    pub(crate) esp_size: u64,
-    pub(crate) home_id: Uuid,
+    pub(crate) esp: Esp,
+    pub(crate) root: DataPartition,
+    pub(crate) swap: Option<DataPartition>,
 }
 
-pub(crate) struct SwapPartition {
+pub(crate) struct Esp {
     pub(crate) path: PathBuf,
-    pub(crate) id: Uuid,
+    pub(crate) part_uuid: Uuid,
+    pub(crate) start_lba: u64,
+    pub(crate) sectors: u64,
+}
+
+pub(crate) struct DataPartition {
+    pub(crate) path: PathBuf,
+    pub(crate) fs_uuid: Uuid,
 }
 
 pub(crate) fn list() -> Result<Vec<Disk>> {
@@ -223,106 +225,79 @@ impl Disk {
             .checked_sub((128_u64 * 128).div_ceil(sector) + 2)
             .context("drive has no room for backup GPT")?;
         let esp_start = align;
-        let esp_size = config.partitions.efi.div_ceil(sector);
+        let esp_size = config.partitions.efi.bytes().div_ceil(sector);
         let root_start = (esp_start + esp_size).div_ceil(align) * align;
-        let home_start = ((last + 1)
-            .checked_sub(config.partitions.home.div_ceil(sector))
-            .context("no room for home partition")?
-            / align)
-            * align;
-        let root_limit = (home_start
-            .checked_sub(swap_bytes.div_ceil(sector))
-            .context("no room for swap")?
-            / align)
-            * align;
+        let usable_end = last + 1;
+        let root_limit = if swap.is_some() {
+            let swap_start = usable_end
+                .checked_sub(swap_bytes.div_ceil(sector))
+                .context("no room for swap")?;
+            swap_start / align * align
+        } else {
+            usable_end
+        };
         ensure!(
-            root_limit.saturating_sub(root_start) >= config.partitions.root_min.div_ceil(sector),
+            root_limit.saturating_sub(root_start)
+                >= config.partitions.root_min.bytes().div_ceil(sector),
             "no room for root partition"
         );
-        let esp_id = crypto::uuid()?;
-        let home_id = crypto::uuid()?;
-        let part_path = |n: u32| -> Result<PathBuf> {
-            let name = self
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .context("invalid disk name")?;
-            let sep = if name.as_bytes().last().is_some_and(u8::is_ascii_digit) {
-                "p"
-            } else {
-                ""
-            };
-            Ok(self.path.with_file_name(format!("{name}{sep}{n}")))
-        };
-        let create = |name: &str, part_type, part_guid, first_lba, last_lba| Partition {
-            part_type_guid: part_type,
-            part_guid,
-            first_lba,
-            last_lba,
-            flags: 0,
-            name: name.into(),
-        };
-        let mut partitions = BTreeMap::from([
-            (
-                1,
-                create(
-                    "EFI",
-                    partition_types::EFI,
-                    esp_id,
-                    esp_start,
-                    esp_start + esp_size - 1,
-                ),
-            ),
-            (
-                2,
-                create(
-                    "root",
-                    partition_types::LINUX_FS,
-                    crypto::uuid()?,
-                    root_start,
-                    root_limit - 1,
-                ),
-            ),
-        ]);
-        let swap = if swap.is_some() {
-            partitions.insert(
-                3,
-                create(
-                    "swap",
-                    partition_types::LINUX_SWAP,
-                    crypto::uuid()?,
-                    root_limit,
-                    home_start - 1,
-                ),
-            );
-            Some(SwapPartition {
-                path: part_path(3)?,
-                id: crypto::uuid()?,
-            })
+        let disk_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid disk name")?;
+        let sep = if disk_name.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+            "p"
         } else {
-            None
+            ""
         };
-        let home_n = if swap.is_some() { 4 } else { 3 };
-        partitions.insert(
-            home_n,
-            create(
-                "home",
-                partition_types::LINUX_FS,
-                crypto::uuid()?,
-                home_start,
-                last,
-            ),
-        );
-        let layout = Layout {
-            esp: part_path(1)?,
-            root: part_path(2)?,
-            home: part_path(home_n)?,
-            swap,
-            esp_id,
-            esp_start,
-            esp_size,
-            home_id,
+        let part_path = |n| self.path.with_file_name(format!("{disk_name}{sep}{n}"));
+        let mut partitions = BTreeMap::new();
+        let mut add = |number, name: &str, part_type_guid, first_lba, last_lba| -> Result<Uuid> {
+            let part_guid = crypto::uuid()?;
+            partitions.insert(
+                number,
+                Partition {
+                    part_type_guid,
+                    part_guid,
+                    first_lba,
+                    last_lba,
+                    flags: 0,
+                    name: name.into(),
+                },
+            );
+            Ok(part_guid)
         };
+        let esp = Esp {
+            path: part_path(1),
+            part_uuid: add(
+                1,
+                "EFI",
+                partition_types::EFI,
+                esp_start,
+                esp_start + esp_size - 1,
+            )?,
+            start_lba: esp_start,
+            sectors: esp_size,
+        };
+        let mut add_data = |number, name, kind, start, end| -> Result<DataPartition> {
+            add(number, name, kind, start, end)?;
+            Ok(DataPartition {
+                path: part_path(number),
+                fs_uuid: crypto::uuid()?,
+            })
+        };
+        let root = add_data(
+            2,
+            "root",
+            partition_types::LINUX_FS,
+            root_start,
+            root_limit - 1,
+        )?;
+        let swap = swap
+            .map(|_| add_data(3, "swap", partition_types::LINUX_SWAP, root_limit, last))
+            .transpose()?;
+        let layout = Layout { esp, root, swap };
         device.write_table(partitions)?;
         layout.wait_for_devices(&self.identity)?;
         Ok(layout)
@@ -405,10 +380,9 @@ impl PartitionDevice {
 impl Layout {
     fn wait_for_devices(&self, disk: &Identity) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(30);
-        let parts = [&self.esp, &self.root]
+        let parts = [&self.esp.path, &self.root.path]
             .into_iter()
-            .chain(self.swap.iter().map(|swap| &swap.path))
-            .chain([&self.home]);
+            .chain(self.swap.iter().map(|swap| &swap.path));
         for (index, part) in parts.enumerate() {
             loop {
                 match part.symlink_metadata() {

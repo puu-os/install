@@ -30,7 +30,7 @@ use ratatui::layout::Rect;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::{SigId, low_level::unregister};
 
-use crate::config::{Cluster, Config};
+use crate::config::{Cluster, Config, RootFs};
 use crate::disk::{self, Disk};
 use crate::image::ImageSource;
 use crate::{firmware, system::Mounts};
@@ -74,6 +74,7 @@ enum Action {
 
 #[derive(Clone, Copy)]
 enum BootOption {
+    RootFs,
     SecureBoot,
     Hibernate,
 }
@@ -147,6 +148,7 @@ struct SwapPlan {
 }
 
 struct BootOptions {
+    root_fs: RootFs,
     firmware: Result<Option<bool>>,
     swap: Result<SwapPlan>,
     enroll: bool,
@@ -154,7 +156,7 @@ struct BootOptions {
 }
 
 impl BootOptions {
-    fn new(minimum: u64) -> Self {
+    fn new(minimum: u64, root_fs: RootFs) -> Self {
         let firmware = firmware::setup_mode();
         let enroll = matches!(firmware, Ok(Some(true)));
         let swap = disk::swap_bytes().and_then(|bytes| {
@@ -168,6 +170,7 @@ impl BootOptions {
             })
         });
         Self {
+            root_fs,
             firmware,
             swap,
             enroll,
@@ -259,7 +262,7 @@ impl Wizard {
         let minimum = config.minimum_bytes()?;
         let identity = IdentityDraft::new(&config);
         let zones = Zones::new(&config.identity.timezone)?;
-        let options = BootOptions::new(minimum);
+        let options = BootOptions::new(minimum, config.partitions.root_fs);
         Ok(Self {
             config: Arc::new(config),
             image: Arc::new(image),
@@ -447,7 +450,7 @@ impl Wizard {
             Action::Start => {
                 self.target = None;
                 self.zones.reset_filter();
-                self.options = BootOptions::new(self.minimum);
+                self.options = BootOptions::new(self.minimum, self.config.partitions.root_fs);
                 self.scan.refresh();
                 self.goto(Page::Target);
             }
@@ -482,6 +485,7 @@ impl Wizard {
                 }
             }
             Action::Toggle(option) if self.page == Page::Options => match option {
+                BootOption::RootFs => self.options.root_fs = self.options.root_fs.other(),
                 BootOption::SecureBoot if self.options.setup_mode() => {
                     self.options.enroll = !self.options.enroll
                 }

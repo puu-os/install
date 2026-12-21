@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use nix::{ioctl_read, ioctl_write_ptr, libc};
 use uuid::{Uuid, uuid};
 
-use crate::disk::Layout;
+use crate::disk::Esp;
 
 const ROOT: &str = "/sys/firmware/efi/efivars";
 pub(crate) const GLOBAL: Uuid = uuid!("8be4df61-93ca-11d2-aa0d-00e098032b8c");
@@ -104,7 +104,7 @@ pub(crate) fn reboot_to_setup() -> Result<()> {
     )
 }
 
-pub(crate) fn register(branding: &str, layout: &Layout) -> Result<()> {
+pub(crate) fn register(branding: &str, esp: &Esp) -> Result<()> {
     let previous = read("BootOrder", GLOBAL)?;
     let mut ids = BTreeSet::new();
     if let Some(order) = &previous {
@@ -146,9 +146,9 @@ pub(crate) fn register(branding: &str, layout: &Layout) -> Result<()> {
     let file = utf16(file);
     let mut device = vec![4, 1, 42, 0];
     device.extend(1_u32.to_le_bytes());
-    device.extend(layout.esp_start.to_le_bytes());
-    device.extend(layout.esp_size.to_le_bytes());
-    device.extend(layout.esp_id.to_bytes_le());
+    device.extend(esp.start_lba.to_le_bytes());
+    device.extend(esp.sectors.to_le_bytes());
+    device.extend(esp.part_uuid.to_bytes_le());
     device.extend([2, 2, 4, 4]);
     device.extend(u16::try_from(file.len() + 4)?.to_le_bytes());
     device.extend(file);

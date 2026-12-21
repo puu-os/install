@@ -4,11 +4,15 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use path_clean::PathClean;
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error, IgnoredAny},
+};
 use zeroize::Zeroizing;
 
 pub(crate) const MIB: u64 = 1024 * 1024;
@@ -43,24 +47,109 @@ impl Default for Branding {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Partitions {
-    #[serde(deserialize_with = "size")]
-    pub(crate) efi: u64,
-    #[serde(deserialize_with = "size")]
-    pub(crate) root_min: u64,
-    #[serde(deserialize_with = "size")]
-    pub(crate) home: u64,
+    pub(crate) efi: PartitionSize,
+    pub(crate) root_min: PartitionSize,
+    pub(crate) root_fs: RootFs,
+    #[serde(rename = "home", deserialize_with = "legacy_home")]
+    _legacy_home: (),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RootFs {
+    Xfs,
+    Ext4,
+}
+
+impl RootFs {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Xfs => "xfs",
+            Self::Ext4 => "ext4",
+        }
+    }
+
+    pub(crate) const fn other(self) -> Self {
+        match self {
+            Self::Ext4 => Self::Xfs,
+            Self::Xfs => Self::Ext4,
+        }
+    }
+
+    pub(crate) const fn home_storage(self) -> HomeStorage {
+        match self {
+            Self::Ext4 => HomeStorage::Fscrypt,
+            Self::Xfs => HomeStorage::Directory,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HomeStorage {
+    Fscrypt,
+    Directory,
+}
+
+impl HomeStorage {
+    pub(crate) const fn description(self) -> &'static str {
+        match self {
+            Self::Fscrypt => "fscrypt v2 encrypted home",
+            Self::Directory => "unencrypted directory home",
+        }
+    }
+}
+
+fn legacy_home<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    if Option::<IgnoredAny>::deserialize(deserializer)?.is_some() {
+        return Err(D::Error::custom(
+            "separate home partitions are no longer supported; remove partitions.home or set it to null",
+        ));
+    }
+    Ok(())
 }
 
 impl Default for Partitions {
     fn default() -> Self {
         Self {
-            efi: 512 * MIB,
-            root_min: 64 * GIB,
-            home: 256 * GIB,
+            efi: PartitionSize(const { NonZeroU64::new(512 * MIB).unwrap() }),
+            root_min: PartitionSize(const { NonZeroU64::new(64 * GIB).unwrap() }),
+            root_fs: RootFs::Ext4,
+            _legacy_home: (),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PartitionSize(NonZeroU64);
+
+impl PartitionSize {
+    pub(crate) const fn bytes(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl<'de> Deserialize<'de> for PartitionSize {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = String::deserialize(deserializer)?;
+        let multiplier = match value.pop() {
+            Some('K') => 1 << 10,
+            Some('M') => MIB,
+            Some('G') => GIB,
+            Some('T') => 1 << 40,
+            Some('P') => 1 << 50,
+            _ => return Err(D::Error::custom("size must use K, M, G, T or P")),
+        };
+        value
+            .parse::<u64>()
+            .ok()
+            .and_then(|count| count.checked_mul(multiplier))
+            .and_then(NonZeroU64::new)
+            .map(Self)
+            .ok_or_else(|| D::Error::custom("invalid partition size"))
     }
 }
 
@@ -69,7 +158,8 @@ impl Default for Partitions {
 pub(crate) struct Labels {
     pub(crate) root: String,
     pub(crate) swap: String,
-    pub(crate) home: String,
+    #[serde(rename = "home")]
+    legacy_home: Option<String>,
 }
 
 impl Default for Labels {
@@ -77,7 +167,7 @@ impl Default for Labels {
         Self {
             root: "root".into(),
             swap: "swap".into(),
-            home: "home".into(),
+            legacy_home: None,
         }
     }
 }
@@ -229,8 +319,8 @@ impl Config {
         let sizes = &self.partitions;
         sizes
             .efi
-            .checked_add(sizes.root_min)
-            .and_then(|bytes| bytes.checked_add(sizes.home))
+            .bytes()
+            .checked_add(sizes.root_min.bytes())
             .and_then(|bytes| bytes.checked_add(GIB))
             .context("partition sizes overflow")
     }
@@ -245,9 +335,11 @@ impl Config {
         for (field, label, max) in [
             ("labels.root", &self.labels.root, 12),
             ("labels.swap", &self.labels.swap, 15),
-            ("labels.home", &self.labels.home, 16),
         ] {
             valid_label(field, label, max)?;
+        }
+        if let Some(label) = &self.labels.legacy_home {
+            valid_label("labels.home", label, 16)?;
         }
         normalize_optional(&mut self.image.source_label);
         if let Some(label) = &self.image.source_label {
@@ -322,24 +414,6 @@ impl Seed {
         );
         Ok(())
     }
-}
-
-fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let mut value = String::deserialize(deserializer)?;
-    let multiplier = match value.pop() {
-        Some('K') => 1 << 10,
-        Some('M') => MIB,
-        Some('G') => GIB,
-        Some('T') => 1 << 40,
-        Some('P') => 1 << 50,
-        _ => return Err(D::Error::custom("size must use K, M, G, T or P")),
-    };
-    value
-        .parse::<u64>()
-        .ok()
-        .and_then(|count| count.checked_mul(multiplier))
-        .filter(|&bytes| bytes != 0)
-        .ok_or_else(|| D::Error::custom("invalid partition size"))
 }
 
 fn normalize_optional(value: &mut Option<String>) {

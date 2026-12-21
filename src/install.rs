@@ -21,9 +21,9 @@ use serde::Serialize;
 use walkdir::WalkDir;
 use zeroize::Zeroizing;
 
-use crate::config::{Cluster, Config, Seed};
+use crate::config::{Cluster, Config, HomeStorage, RootFs, Seed};
 use crate::crypto;
-use crate::disk::Disk;
+use crate::disk::{Disk, Layout};
 use crate::firmware;
 use crate::image::{ImageSource, VerifiedImage};
 use crate::password;
@@ -31,13 +31,30 @@ use crate::system::{self, Log, Mounts};
 
 const TARGET: &str = "/run/puu-install/target";
 const DEPLOYMENT: &str = "/run/puu-install/deployment";
-const ESP: &str = "/run/puu-install/esp";
+const ESP_MOUNT_OPTIONS: &str = "fmask=0177,dmask=0077";
 const VAR_TMP: &str = "/var/tmp";
 const HEARTBEAT: Duration = Duration::from_secs(30);
 pub(crate) const BOOTC_CHILD: &str = "--internal-bootc-child";
 
+fn format_ext4(mke2fs: &Path, label: &str, uuid: uuid::Uuid) -> Command {
+    let mut command = Command::new(mke2fs);
+    command.args([
+        "-t",
+        "ext4",
+        "-O",
+        "encrypt",
+        "-F",
+        "-L",
+        label,
+        "-U",
+        &uuid.to_string(),
+    ]);
+    command
+}
+
 pub(crate) struct Options {
     pub(crate) disk: Disk,
+    pub(crate) root_fs: RootFs,
     pub(crate) swap: Option<NonZeroU64>,
     pub(crate) secure_boot: bool,
     pub(crate) username: String,
@@ -54,10 +71,8 @@ pub(crate) enum Step {
     FormatEfi,
     FormatRoot,
     FormatSwap,
-    FormatHome,
     Mount,
     Deploy,
-    MountHome,
     ConfigureMounts,
     Firstboot,
     K3s,
@@ -70,7 +85,7 @@ pub(crate) enum Step {
 }
 
 impl Step {
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Dependencies,
         Self::SetupMode,
         Self::VerifyImage,
@@ -78,10 +93,8 @@ impl Step {
         Self::FormatEfi,
         Self::FormatRoot,
         Self::FormatSwap,
-        Self::FormatHome,
         Self::Mount,
         Self::Deploy,
-        Self::MountHome,
         Self::ConfigureMounts,
         Self::Firstboot,
         Self::K3s,
@@ -102,10 +115,8 @@ impl Step {
             Self::FormatEfi => "Format EFI system partition",
             Self::FormatRoot => "Format root filesystem",
             Self::FormatSwap => "Format swap partition",
-            Self::FormatHome => "Format home filesystem",
             Self::Mount => "Mount target filesystems",
             Self::Deploy => "Install bootc image",
-            Self::MountHome => "Mount home filesystem",
             Self::ConfigureMounts => "Configure persistent mounts",
             Self::Firstboot => "Configure firstboot identity",
             Self::K3s => "Configure k3s cluster",
@@ -166,8 +177,11 @@ pub(crate) fn run(
     let bootc = system::resolve_program("bootc")?;
     system::resolve_program("bootctl")?;
     let mkfs_fat = system::resolve_program("mkfs.fat")?;
-    let mkfs_xfs = system::resolve_program("mkfs.xfs")?;
-    let mke2fs = system::resolve_program("mke2fs")?;
+    let root_fs = options.root_fs;
+    let mkfs_root = system::resolve_program(match root_fs {
+        RootFs::Ext4 => "mke2fs",
+        RootFs::Xfs => "mkfs.xfs",
+    })?;
     let mkswap = options
         .swap
         .map(|_| system::resolve_program("mkswap"))
@@ -182,7 +196,6 @@ pub(crate) fn run(
     Step::VerifyImage.start(&mut log, &mut observer)?;
     let verified = image.verify(&config.image)?;
     let esp_volume_id = hex::encode(crypto::random::<4>()?);
-    let root_uuid = format!("uuid={}", crypto::uuid()?);
     observer.commit()?;
     Step::Partition.start(&mut log, &mut observer)?;
     let layout = options.disk.partition(config, options.swap)?;
@@ -190,56 +203,59 @@ pub(crate) fn run(
     log.run(
         Command::new(mkfs_fat)
             .args(["-F32", "-n", "EFI", "-i", &esp_volume_id])
-            .arg(&layout.esp),
+            .arg(&layout.esp.path),
     )?;
     Step::FormatRoot.start(&mut log, &mut observer)?;
-    log.run(
-        Command::new(mkfs_xfs)
-            .args(["-f", "-L", &config.labels.root, "-m", &root_uuid])
-            .arg(&layout.root),
-    )?;
-    let swap_id = if let Some(swap) = &layout.swap {
+    let root_uuid = layout.root.fs_uuid;
+    let mut format_root = match root_fs {
+        RootFs::Xfs => {
+            let mut command = Command::new(mkfs_root);
+            command.args([
+                "-f",
+                "-L",
+                &config.labels.root,
+                "-m",
+                &format!("uuid={root_uuid}"),
+            ]);
+            command
+        }
+        RootFs::Ext4 => format_ext4(&mkfs_root, &config.labels.root, root_uuid),
+    };
+    log.run(format_root.arg(&layout.root.path))?;
+    if let Some(swap) = &layout.swap {
         Step::FormatSwap.start(&mut log, &mut observer)?;
         log.run(
             Command::new(mkswap.context("missing mkswap for swap partition")?)
-                .args(["-L", &config.labels.swap, "-U", &swap.id.to_string()])
+                .args(["-L", &config.labels.swap, "-U", &swap.fs_uuid.to_string()])
                 .arg(&swap.path),
         )?;
-        Some(swap.id)
-    } else {
-        None
-    };
-    Step::FormatHome.start(&mut log, &mut observer)?;
-    log.run(
-        Command::new(mke2fs)
-            .args([
-                "-t",
-                "ext4",
-                "-O",
-                "encrypt",
-                "-F",
-                "-L",
-                &config.labels.home,
-                "-U",
-                &layout.home_id.to_string(),
-            ])
-            .arg(&layout.home),
-    )?;
+    }
     Step::Mount.start(&mut log, &mut observer)?;
     let mut mounts = Mounts::default();
     let target = Path::new(TARGET);
-    mounts.mount(&layout.root, target, Some("xfs"), MsFlags::empty(), None)?;
+    mounts.mount(
+        &layout.root.path,
+        target,
+        Some(root_fs.name()),
+        MsFlags::empty(),
+        None,
+    )?;
+    let esp = target.join("boot");
+    mounts.mount(
+        &layout.esp.path,
+        &esp,
+        Some("vfat"),
+        MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some(ESP_MOUNT_OPTIONS),
+    )?;
     Step::Deploy.start(&mut log, &mut observer)?;
+    let swap_id = layout.swap.as_ref().map(|swap| swap.fs_uuid);
     install_image(&mut log, &bootc, config, &verified, swap_id, |percent| {
         observer.progress(percent)
     })?;
-    Step::MountHome.start(&mut log, &mut observer)?;
     let deployment = resolve_deployment(&mut mounts, &mut log, &bootc)?;
-    let home = deployment.join("var/home");
-    mounts.mount(&layout.home, &home, Some("ext4"), MsFlags::empty(), None)?;
     Step::ConfigureMounts.start(&mut log, &mut observer)?;
-    let etc = deployment.join("etc");
-    configure_mounts(&etc, layout.esp_id, layout.home_id, swap_id)?;
+    configure_mounts(&deployment.join("etc"), &layout)?;
     Step::Firstboot.start(&mut log, &mut observer)?;
     firstboot(deployment, config)?;
     if let Some(cluster) = cluster {
@@ -265,21 +281,13 @@ pub(crate) fn run(
     }
     if options.secure_boot {
         Step::Sign.start(&mut log, &mut observer)?;
-        let esp = Path::new(ESP);
-        mounts.mount(
-            &layout.esp,
-            esp,
-            Some("vfat"),
-            MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-            Some("fmask=0177,dmask=0077"),
-        )?;
         let key_store = system::checked_dir(deployment, Path::new("var/lib/sbctl"))?;
-        let signed = crate::secure_boot::SignedEsp::sign(&key_store, esp)?;
+        let signed = crate::secure_boot::SignedEsp::sign(&key_store, &esp)?;
         Step::Enroll.start(&mut log, &mut observer)?;
         signed.enroll()?;
     }
     Step::Nvram.start(&mut log, &mut observer)?;
-    firmware::register(&config.branding.name, &layout)?;
+    firmware::register(&config.branding.name, &layout.esp)?;
     Step::Cleanup.start(&mut log, &mut observer)?;
     sync();
     mounts.cleanup()
@@ -509,36 +517,40 @@ fn resolve_deployment(mounts: &mut Mounts, log: &mut Log, bootc: &Path) -> Resul
     Ok(root)
 }
 
-fn configure_mounts(
-    etc: &Path,
-    esp: uuid::Uuid,
-    home: uuid::Uuid,
-    swap: Option<uuid::Uuid>,
-) -> Result<()> {
+fn configure_mounts(etc: &Path, layout: &Layout) -> Result<()> {
     let fstab = etc.join("fstab");
-    let existing = match fs::read_to_string(&fstab) {
-        Ok(data) => data,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).context("read target fstab"),
+    let existing = match File::open(&fstab) {
+        Ok(file) => Some(BufReader::new(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("open target fstab"),
     };
     system::write_file(&fstab, 0o644, |out| {
-        for line in existing.lines() {
-            let mut fields = line.split_ascii_whitespace();
-            if fields.next().is_some_and(|field| !field.starts_with('#'))
-                && (matches!(fields.next(), Some("/" | "/boot" | "/var/home"))
-                    || fields.next() == Some("swap"))
-            {
-                continue;
+        if let Some(mut reader) = existing {
+            let mut line = String::new();
+            while reader.read_line(&mut line).context("read target fstab")? != 0 {
+                let mut fields = line.split_ascii_whitespace();
+                let source = fields.next();
+                let mountpoint = fields.next();
+                let filesystem = fields.next();
+                let managed = source.is_some_and(|field| !field.starts_with('#'))
+                    && (matches!(mountpoint, Some("/" | "/boot" | "/home" | "/var/home"))
+                        || filesystem == Some("swap"));
+                if !managed {
+                    out.write_all(line.as_bytes())?;
+                    if !line.ends_with('\n') {
+                        writeln!(out)?;
+                    }
+                }
+                line.clear();
             }
-            writeln!(out, "{line}")?;
         }
         writeln!(
             out,
-            "PARTUUID={esp} /boot vfat fmask=0177,dmask=0077,noexec,nosuid,nodev 0 2"
+            "PARTUUID={} /boot vfat fmask=0177,dmask=0077,noexec,nosuid,nodev 0 2",
+            layout.esp.part_uuid,
         )?;
-        writeln!(out, "UUID={home} /var/home ext4 defaults 0 2")?;
-        if let Some(swap) = swap {
-            writeln!(out, "UUID={swap} none swap defaults 0 0")?;
+        if let Some(swap) = &layout.swap {
+            writeln!(out, "UUID={} none swap defaults 0 0", swap.fs_uuid)?;
         }
         Ok(())
     })?;
@@ -546,7 +558,7 @@ fn configure_mounts(
         etc,
         Path::new("systemd/zram-generator.conf.d/99-puu-install.conf"),
     )?;
-    if swap.is_some() {
+    if layout.swap.is_some() {
         system::remove_file(&zram)
     } else {
         system::write_text(
@@ -591,7 +603,7 @@ struct Homed<'a> {
     member_of: &'a [String],
     home_directory: String,
     image_path: String,
-    storage: &'static str,
+    storage: HomeStorage,
     #[serde(skip_serializing_if = "Option::is_none")]
     preferred_session_launcher: Option<&'a str>,
     enforce_password_policy: bool,
@@ -621,7 +633,7 @@ fn stage_homed(deployment: &Path, config: &Config, options: &Options) -> Result<
         member_of: &config.homed.groups,
         home_directory: format!("/var/home/{name}"),
         image_path: format!("/var/home/{name}.homedir"),
-        storage: "fscrypt",
+        storage: options.root_fs.home_storage(),
         preferred_session_launcher: config.homed.session_launcher.as_deref(),
         enforce_password_policy: false,
         secret: Secret {

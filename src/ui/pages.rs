@@ -594,6 +594,16 @@ impl Wizard {
         let mut rows = vec![
             (
                 format!(
+                    "Root: {} ({}) — switch to {}",
+                    options.root_fs.name(),
+                    options.root_fs.home_storage().description(),
+                    options.root_fs.other().name(),
+                )
+                .into(),
+                Some(Action::Toggle(BootOption::RootFs)),
+            ),
+            (
+                format!(
                     "[{}] Secure Boot — enroll firmware keys{}",
                     check(options.enroll),
                     if options.setup_mode() {
@@ -657,7 +667,7 @@ impl Wizard {
         if let Err(error) = &self.options.swap {
             paragraph(
                 frame,
-                below(area, 9),
+                below(area, 10),
                 format!(
                     "Hibernate unavailable: {}",
                     terminal_text(&error.to_string())
@@ -673,6 +683,7 @@ impl Wizard {
                 .fg(WARNING),
             row(area, 0),
         );
+        let root_fs = self.options.root_fs;
         let identity = &self.config.identity;
         let hibernate = self.options.selected_swap().map_or_else(
             || "Disabled (zram)".into(),
@@ -694,6 +705,8 @@ impl Wizard {
         for (index, (name, value)) in [
             ("Target disk", target.as_str()),
             ("Disk model", &model),
+            ("Root filesystem", root_fs.name()),
+            ("Home (/var/home)", root_fs.home_storage().description()),
             ("Hostname", self.identity.hostname.value().trim()),
             ("User name", self.identity.username.value().trim()),
             ("Shell", self.identity.shell),
@@ -720,7 +733,7 @@ impl Wizard {
         }
         widgets::rows(
             frame,
-            below(area, 11),
+            below(area, 13),
             REVIEW.len(),
             Some(self.cursor),
             |index| {
