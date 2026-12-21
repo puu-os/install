@@ -194,7 +194,7 @@ pub(crate) fn run(
         );
     }
     Step::VerifyImage.start(&mut log, &mut observer)?;
-    let verified = image.verify(&config.image)?;
+    let verified = image.verify(&config.image, &mut log)?;
     let esp_volume_id = hex::encode(crypto::random::<4>()?);
     observer.commit()?;
     Step::Partition.start(&mut log, &mut observer)?;
@@ -255,6 +255,7 @@ pub(crate) fn run(
     install_image(&mut log, &bootc, config, &verified, swap_id, |percent| {
         observer.progress(percent)
     })?;
+    drop(verified);
     let deployment = resolve_deployment(&mut mounts, &mut log, &bootc)?;
     Step::ConfigureMounts.start(&mut log, &mut observer)?;
     configure_mounts(&deployment.join("etc"), &layout)?;
@@ -273,7 +274,7 @@ pub(crate) fn run(
         let mut last_percent = 0;
         for (index, seed) in seeds.iter().enumerate() {
             log.line(&format!("Pre-stage {}", seed.name))?;
-            seed_store(&mut log, deployment, seed)?;
+            seed_store(&mut log, deployment, seed, image.copy_live_stores)?;
             let percent = ((index + 1) * 100 / seeds.len()) as u64;
             if percent != last_percent {
                 observer.progress(percent);
@@ -328,8 +329,11 @@ fn install_image(
         .args(["install", "to-filesystem"])
         .env("CONTAINERS_STORAGE_CONF", storage_config)
         .env("TMPDIR", VAR_TMP);
-    if let Some(source) = image.source {
+    if let Some(source) = image.source.as_deref() {
         command.args(["--source-imgref", source]);
+    }
+    if image.enforce_policy {
+        command.arg("--enforce-container-sigpolicy");
     }
     command.args([
         "--target-imgref",
@@ -765,8 +769,8 @@ fn checked_path(base: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(system::checked_dir(base, parent)?.join(name))
 }
 
-fn seed_store(log: &mut Log, root: &Path, seed: &Seed) -> Result<()> {
-    if let Some(source) = &seed.live_store {
+fn seed_store(log: &mut Log, root: &Path, seed: &Seed, copy_live_store: bool) -> Result<()> {
+    if copy_live_store && let Some(source) = &seed.live_store {
         match source.metadata() {
             Ok(meta) => {
                 ensure!(

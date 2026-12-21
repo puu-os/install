@@ -134,15 +134,14 @@ fn temp_path(parent: &Path, prefix: &str) -> Result<PathBuf> {
     Ok(parent.join(format!("{prefix}{}", hex::encode(crypto::random::<16>()?))))
 }
 
-pub(crate) fn tempdir(
-    parent: &Path,
-    prefix: &str,
-) -> Result<impl std::ops::Deref<Target = PathBuf>> {
+pub(crate) type TempDir = ScopeGuard<PathBuf, fn(PathBuf)>;
+
+pub(crate) fn tempdir(parent: &Path, prefix: &str) -> Result<TempDir> {
     let path = temp_path(parent, prefix)?;
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     Ok(guard(path, |path| {
         if let Err(error) = fs::remove_dir_all(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
+            && error.kind() != io::ErrorKind::NotFound
         {
             eprintln!("puu-install: remove {}: {error}", path.display());
         }

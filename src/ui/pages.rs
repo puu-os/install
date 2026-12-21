@@ -483,7 +483,7 @@ impl Wizard {
                 };
                 frame.render_widget(Line::from(brand).fg(ACCENT), row(body, 0));
                 frame.render_widget(
-                    Line::from(format!("Image: {}", self.image.target)),
+                    Line::from(format!("Image: {}", self.image.display_reference())),
                     row(body, 1),
                 );
                 menu(frame, below(body, 3), &WELCOME, self.cursor);
