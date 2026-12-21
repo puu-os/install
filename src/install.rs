@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
@@ -247,11 +247,15 @@ pub(crate) fn run(
     let seeds = &config.seeds;
     if !seeds.is_empty() {
         Step::Seed.start(&mut log, &mut observer)?;
+        let mut last_percent = 0;
         for (index, seed) in seeds.iter().enumerate() {
             log.line(&format!("Pre-stage {}", seed.name))?;
             seed_store(&mut log, deployment, seed)?;
-            let completed = index + 1;
-            observer.progress((completed * 100 / seeds.len()) as u64);
+            let percent = ((index + 1) * 100 / seeds.len()) as u64;
+            if percent != last_percent {
+                observer.progress(percent);
+                last_percent = percent;
+            }
         }
     }
     if options.secure_boot {
@@ -766,14 +770,28 @@ fn seed_store(log: &mut Log, root: &Path, seed: &Seed) -> Result<()> {
     }
     if let Some(manifest) = &seed.manifest_path {
         let manifest = checked_path(root, manifest.strip_prefix("/")?)?;
-        match fs::read_to_string(manifest) {
-            Ok(data)
-                if data
-                    .lines()
-                    .any(|line| !line.split('#').next().unwrap_or_default().trim().is_empty()) => {}
-            Ok(_) => return Ok(()),
+        let file = match File::open(&manifest) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error).context("read store seed manifest"),
+            Err(error) => {
+                return Err(error).with_context(|| format!("open {}", manifest.display()));
+            }
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            if reader
+                .read_line(&mut line)
+                .with_context(|| format!("read {}", manifest.display()))?
+                == 0
+            {
+                return Ok(());
+            }
+            let entry = line.split_once('#').map_or(line.as_str(), |(text, _)| text);
+            if !entry.trim().is_empty() {
+                break;
+            }
+            line.clear();
         }
     }
     let Some(helper) = &seed.sync_helper else {
