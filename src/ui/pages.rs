@@ -4,22 +4,20 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io;
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use cursive::Cursive;
-use cursive::event::{Event, EventResult, EventTrigger, Key};
-use cursive::utils::markup::StyledString;
-use cursive::view::{Nameable, Resizable, Scrollable, View};
-use cursive::views::{
-    Button, Checkbox, Dialog, EditView, LinearLayout, OnEventView, SelectView, TextView,
-};
-use zeroize::Zeroizing;
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::config::{Config, GIB, MIB, validate_hostname, validate_timezone, validate_username};
 
-use super::widgets::{ACCENT, Chrome, ERROR, Menu, SecretEdit, WARNING};
+use super::installation::LogMotion;
+use super::widgets::{self, ACCENT, ERROR, Editor, HIGHLIGHT, MUTED, WARNING};
 use super::{Action, BootOption, Modal, Page, Wizard};
 
 const LOCALES: [(&str, &str); 10] = [
@@ -35,172 +33,176 @@ const LOCALES: [(&str, &str); 10] = [
     ("Spanish", "es_ES.UTF-8"),
 ];
 
-const HOSTNAME: &str = "hostname";
-const USERNAME: &str = "user-name";
-const PASSWORD: &str = "password";
-const REPEAT: &str = "repeated-password";
-const REVEAL: &str = "show-password";
-const LOCALE: &str = "language";
-const SHELL: &str = "shell";
-const IDENTITY_ERROR: &str = "identity-error";
-const FILTER: &str = "zone-filter";
-const MATCHES: &str = "zone-matches";
-const ZONES: &str = "zones";
-const OPTIONS: &str = "boot-options";
-const COUNTDOWN: &str = "countdown";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Language,
+    Hostname,
+    Username,
+    Password,
+    Repeat,
+    Shell,
+}
+
+impl Field {
+    const ALL: [Self; 6] = [
+        Self::Language,
+        Self::Hostname,
+        Self::Username,
+        Self::Password,
+        Self::Repeat,
+        Self::Shell,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Language => "Language",
+            Self::Hostname => "Hostname",
+            Self::Username => "User name",
+            Self::Password => "Password",
+            Self::Repeat => "Repeat password",
+            Self::Shell => "Shell",
+        }
+    }
+}
 
 pub(super) struct IdentityDraft {
-    pub(super) hostname: String,
-    pub(super) username: String,
-    pub(super) locale: String,
+    pub(super) hostname: Editor,
+    pub(super) username: Editor,
+    pub(super) password: Editor,
+    repeated: Editor,
+    locale: Option<usize>,
+    configured_locale: String,
+    custom_locale: bool,
     pub(super) shell: &'static str,
-    pub(super) password: Zeroizing<String>,
-    repeated: Zeroizing<String>,
-    reveal: bool,
+    focus: usize,
+    pub(super) error: Option<String>,
 }
 
 impl IdentityDraft {
     pub(super) fn new(config: &Config) -> Self {
-        Self {
-            hostname: config.identity.hostname.clone(),
-            username: String::new(),
-            locale: config.identity.locale.clone(),
-            shell: "/bin/bash",
-            password: Zeroizing::default(),
-            repeated: Zeroizing::default(),
-            reveal: false,
-        }
-    }
-
-    fn view(&mut self) -> impl View + use<> {
-        let mut languages = SelectView::new();
-        if !LOCALES.iter().any(|(_, id)| *id == self.locale) {
-            languages.add_item(format!("Configured ({})", self.locale), self.locale.clone());
-        }
-        for (label, locale) in LOCALES {
-            languages.add_item(format!("{label} ({locale})"), locale.to_owned());
-        }
-        let language = languages
+        let configured_locale = config.identity.locale.clone();
+        let locale = LOCALES
             .iter()
-            .position(|(_, value)| *value == self.locale);
-        if let Some(index) = language {
-            languages.set_selection(index);
+            .position(|&(_, locale)| locale == configured_locale);
+        Self {
+            hostname: Editor::new(config.identity.hostname.clone()),
+            username: Editor::default(),
+            password: Editor::default(),
+            repeated: Editor::default(),
+            locale,
+            configured_locale,
+            custom_locale: locale.is_none(),
+            shell: "/bin/bash",
+            focus: 0,
+            error: None,
         }
-        let mut shells = SelectView::new()
-            .item("Bash (/bin/bash)", "/bin/bash")
-            .item("Zsh (/bin/zsh)", "/bin/zsh");
-        shells.set_selection(usize::from(self.shell == "/bin/zsh"));
-        let edit = |name, value: &str| {
-            EditView::new()
-                .content(value)
-                .on_submit(|root, _| Action::Identity.post(root))
-                .with_name(name)
-                .full_width()
-        };
-        let passwords = [
-            ("Password", PASSWORD, std::mem::take(&mut self.password)),
-            (
-                "Repeat password",
-                REPEAT,
-                std::mem::take(&mut self.repeated),
-            ),
-        ];
-        let mut form = LinearLayout::vertical()
-            .child(field(
-                "Language",
-                languages.with_name(LOCALE).scrollable().fixed_height(4),
-            ))
-            .child(field("Hostname", edit(HOSTNAME, &self.hostname)))
-            .child(field("User name", edit(USERNAME, &self.username)));
-        for (label, name, password) in passwords {
-            form.add_child(field(
-                label,
-                SecretEdit::new(password, self.reveal)
-                    .with_name(name)
-                    .full_width(),
-            ));
-        }
-        form.add_child(field(
-            "Show password",
-            Checkbox::new()
-                .with_checked(self.reveal)
-                .on_change(|root, show| {
-                    for name in [PASSWORD, REPEAT] {
-                        root.call_on_name(name, |edit: &mut SecretEdit| edit.reveal(show));
-                    }
-                })
-                .with_name(REVEAL),
-        ));
-        form.add_child(field("Shell", shells.with_name(SHELL)));
-        form.add_child(field(
-            "",
-            Button::new("Continue", |root| Action::Identity.post(root)),
-        ));
-        LinearLayout::vertical()
-            .child(
-                OnEventView::new(form.scrollable())
-                    .on_event(Key::Enter, |root| Action::Identity.post(root))
-                    .full_height(),
-            )
-            .child(TextView::new("").with_name(IDENTITY_ERROR))
     }
 
-    pub(super) fn validate(&self, root: &mut Cursive) -> Result<()> {
-        let hostname = edit_value(root, HOSTNAME);
-        let username = edit_value(root, USERNAME);
-        validate_hostname(hostname.trim())?;
-        validate_username(username.trim())?;
-        let password = root
-            .find_name::<SecretEdit>(PASSWORD)
-            .context("password field unavailable")?;
-        let repeated = root
-            .find_name::<SecretEdit>(REPEAT)
-            .context("repeat password field unavailable")?;
-        ensure!(!password.value().is_empty(), "Password must not be empty");
+    pub(super) fn locale(&self) -> &str {
+        self.locale
+            .map_or(&self.configured_locale, |index| LOCALES[index].1)
+    }
+
+    fn locale_label(&self) -> Cow<'_, str> {
+        self.locale.map_or_else(
+            || Cow::Borrowed(self.configured_locale.as_str()),
+            |index| {
+                let (name, id) = LOCALES[index];
+                Cow::Owned(format!("{name} ({id})"))
+            },
+        )
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        validate_hostname(self.hostname.value().trim())?;
+        validate_username(self.username.value().trim())?;
         ensure!(
-            password.value() == repeated.value(),
+            !self.password.value().is_empty(),
+            "Password must not be empty"
+        );
+        ensure!(
+            self.password.value() == self.repeated.value(),
             "Passwords do not match"
         );
         Ok(())
     }
 
-    pub(super) fn save(&mut self, root: &mut Cursive) {
-        self.hostname = edit_value(root, HOSTNAME).trim().to_owned();
-        self.username = edit_value(root, USERNAME).trim().to_owned();
-        if let Some(locale) = selection::<String>(root, LOCALE) {
-            self.locale.clone_from(&locale);
-        }
-        if let Some(shell) = selection::<&'static str>(root, SHELL) {
-            self.shell = *shell;
-        }
-        self.password = root
-            .call_on_name(PASSWORD, SecretEdit::take)
-            .unwrap_or_default();
-        self.repeated = root
-            .call_on_name(REPEAT, SecretEdit::take)
-            .unwrap_or_default();
-        self.reveal = root
-            .call_on_name(REVEAL, |checkbox: &mut Checkbox| checkbox.is_checked())
-            .unwrap_or_default();
-    }
-
     pub(super) fn clear_passwords(&mut self) {
-        self.password = Zeroizing::default();
-        self.repeated = Zeroizing::default();
-        self.reveal = false;
+        self.password = Editor::default();
+        self.repeated = Editor::default();
+        self.error = None;
     }
 
-    pub(super) fn show_error(&self, root: &mut Cursive, error: &str) {
-        root.call_on_name(IDENTITY_ERROR, |view: &mut TextView| {
-            view.set_content(StyledString::styled(error, ERROR));
-        });
+    fn key(&mut self, key: KeyEvent) -> Option<Action> {
+        let field = Field::ALL[self.focus];
+        match key.code {
+            KeyCode::Enter if key.kind == KeyEventKind::Press => return Some(Action::Identity),
+            KeyCode::Tab => self.focus = (self.focus + 1) % Field::ALL.len(),
+            KeyCode::BackTab => self.focus = (self.focus + Field::ALL.len() - 1) % Field::ALL.len(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                if field == Field::Language =>
+            {
+                let locale_offset = usize::from(self.custom_locale);
+                let index = self.locale.map_or(0, |index| index + locale_offset);
+                let index = cycle(index, LOCALES.len() + locale_offset, key.code);
+                self.locale = index.checked_sub(locale_offset);
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                if field == Field::Shell =>
+            {
+                self.shell = if self.shell == "/bin/bash" {
+                    "/bin/zsh"
+                } else {
+                    "/bin/bash"
+                };
+            }
+            _ => {
+                let editor = match field {
+                    Field::Hostname => &mut self.hostname,
+                    Field::Username => &mut self.username,
+                    Field::Password => &mut self.password,
+                    Field::Repeat => &mut self.repeated,
+                    _ => return None,
+                };
+                if editor.key(key) {
+                    self.error = None;
+                }
+            }
+        }
+        None
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+        for (index, field) in Field::ALL.into_iter().enumerate() {
+            let focused = index == self.focus;
+            let rect = row(area, index as u16);
+            let value = label(frame, rect, field.label(), focused);
+            match field {
+                Field::Language => {
+                    frame.render_widget(Line::from(format!("‹ {} ›", self.locale_label())), value)
+                }
+                Field::Shell => {
+                    frame.render_widget(Line::from(format!("‹ {} ›", self.shell)), value)
+                }
+                Field::Hostname => self.hostname.draw(frame, value, focused, false),
+                Field::Username => self.username.draw(frame, value, focused, false),
+                // The terminal's frame buffers must never contain a password.
+                Field::Password => self.password.draw(frame, value, focused, true),
+                Field::Repeat => self.repeated.draw(frame, value, focused, true),
+            }
+        }
+        if let Some(error) = &self.error {
+            paragraph(frame, below(area, 7), error.as_str(), ERROR);
+        }
     }
 }
 
 pub(super) struct Zones {
-    entries: Arc<[(String, String)]>,
+    entries: Vec<(String, String)>,
+    matches: Vec<usize>,
     selected: usize,
-    filter: String,
+    filter: Editor,
+    editing: bool,
 }
 
 impl Zones {
@@ -228,513 +230,636 @@ impl Zones {
             .binary_search(&current)
             .map_err(|_| anyhow::anyhow!("configured zone missing"))?;
         Ok(Self {
+            matches: (0..zones.len()).collect(),
             entries: zones
                 .into_iter()
                 .map(|zone| (zone.to_owned(), zone.to_ascii_lowercase()))
                 .collect(),
             selected,
-            filter: String::new(),
+            filter: Editor::default(),
+            editing: true,
         })
     }
 
-    fn view(&self) -> impl View + use<> {
-        let mut list = SelectView::new().on_submit(|root, _: &usize| Action::Zone.post(root));
-        Self::filter(&mut list, &self.entries, &self.filter, self.selected);
-        let count = list.len();
-        let entries = Arc::clone(&self.entries);
-        let default = self.selected;
-        let filter = EditView::new()
-            .content(&self.filter)
-            .on_edit(move |root, query, _| {
-                let selected = selection::<usize>(root, ZONES).map_or(default, |id| *id);
-                let count = root.call_on_name(ZONES, |list: &mut SelectView<usize>| {
-                    Self::filter(list, &entries, query, selected);
-                    list.len()
-                });
-                if let Some(count) = count {
-                    root.call_on_name(MATCHES, |label: &mut TextView| {
-                        label.set_content(format!("{count} matching zones"));
-                    });
-                }
-            })
-            .on_submit(|root, _| Action::Zone.post(root))
-            .with_name(FILTER);
-        LinearLayout::vertical()
-            .child(field("Filter", filter.full_width()))
-            .child(TextView::new(format!("{count} matching zones")).with_name(MATCHES))
-            .child(list.with_name(ZONES).scrollable().full_screen())
-    }
-
-    fn filter(
-        list: &mut SelectView<usize>,
-        entries: &[(String, String)],
-        query: &str,
-        selected: usize,
-    ) {
-        let query = query.to_ascii_lowercase();
-        list.clear();
-        let mut selected_index = 0;
-        for (index, (zone, lowercase)) in entries.iter().enumerate() {
-            if lowercase.contains(&query) {
-                if index == selected {
-                    selected_index = list.len();
-                }
-                list.add_item(zone, index);
-            }
-        }
-        if !list.is_empty() {
-            list.set_selection(selected_index);
-        }
-    }
-
-    pub(super) fn selected(&self, root: &mut Cursive) -> Option<&str> {
-        let index = selection::<usize>(root, ZONES)?;
-        self.entries.get(*index).map(|(zone, _)| zone.as_str())
-    }
-
-    pub(super) fn save(&mut self, root: &mut Cursive) {
-        self.filter = edit_value(root, FILTER);
-        if let Some(index) = selection::<usize>(root, ZONES) {
-            self.selected = *index;
-        }
+    fn filter(&mut self) {
+        let previous = self.matches.get(self.selected).copied();
+        let query = self.filter.value().to_ascii_lowercase();
+        self.matches.clear();
+        self.matches.extend(
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, lower))| lower.contains(&query).then_some(index)),
+        );
+        self.selected = previous
+            .and_then(|index| self.matches.binary_search(&index).ok())
+            .unwrap_or_default();
     }
 
     pub(super) fn reset_filter(&mut self) {
-        self.filter.clear();
+        self.filter = Editor::default();
+        self.filter();
+        self.editing = true;
+    }
+
+    pub(super) fn selected(&self) -> Option<&str> {
+        self.matches
+            .get(self.selected)
+            .map(|&index| self.entries[index].0.as_str())
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
+            KeyCode::Enter if key.kind == KeyEventKind::Press => return Some(Action::Zone),
+            KeyCode::Tab | KeyCode::BackTab => self.editing = !self.editing,
+            _ if self.editing && !matches!(key.code, KeyCode::Up | KeyCode::Down) => {
+                if self.filter.key(key)
+                    && matches!(
+                        key.code,
+                        KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                    )
+                {
+                    self.filter();
+                }
+            }
+            _ => {
+                if let Some(index) =
+                    widgets::navigate(key.code, self.selected, self.matches.len(), |_| true)
+                {
+                    self.selected = index;
+                }
+            }
+        }
+        None
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+        let value = label(frame, row(area, 0), "Filter", self.editing);
+        self.filter.draw(frame, value, self.editing, false);
+        frame.render_widget(
+            Line::from(format!("{} matching zones", self.matches.len())).fg(MUTED),
+            row(area, 1),
+        );
+        widgets::rows(
+            frame,
+            below(area, 3),
+            self.matches.len(),
+            self.matches.get(self.selected).map(|_| self.selected),
+            |index| Line::from(self.entries[self.matches[index]].0.as_str()),
+        );
     }
 }
 
+const WELCOME: [(&str, Action); 3] = [
+    (
+        "Install system — erase a disk and deploy the image",
+        Action::Start,
+    ),
+    (
+        "Open recovery shell — work without installing",
+        Action::Recovery,
+    ),
+    (
+        "Reboot machine — restart without any changes",
+        Action::RequestReboot,
+    ),
+];
+const REVIEW: [(&str, Action); 2] = [
+    ("Back — return to Options", Action::Back),
+    (
+        "Start installation — erases the target disk",
+        Action::Install,
+    ),
+];
+const REBOOT: [(&str, Action); 2] = [
+    ("Reboot now — start the installed system", Action::Reboot),
+    (
+        "Open shell — inspect the result before rebooting",
+        Action::Recovery,
+    ),
+];
+
 impl Wizard {
-    pub(super) fn render(&mut self, root: &mut Cursive) {
-        root.pop_layer();
+    pub(super) fn page_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let enter = key.code == KeyCode::Enter && key.kind == KeyEventKind::Press;
         match self.page {
-            Page::Welcome => {
-                let mut menu = action_menu();
-                menu.add(
-                    "Install system — erase a disk and deploy the image",
-                    Some(Action::Start),
-                );
-                menu.add(
-                    "Open recovery shell — work without installing",
-                    Some(Action::Recovery),
-                );
-                menu.add(
-                    "Reboot machine — restart without any changes",
-                    Some(Action::RequestReboot),
-                );
-                let brand = self.image.version.as_ref().map_or_else(
-                    || self.config.branding.name.clone(),
-                    |version| format!("{} {}", self.config.branding.name, terminal_text(version)),
-                );
-                let body = LinearLayout::vertical()
-                    .child(TextView::new(StyledString::styled(brand, ACCENT)))
-                    .child(TextView::new(format!("Image: {}", self.image.target)))
-                    .child(TextView::new(""))
-                    .child(TextView::new("Set up the disk layout, first user, time zone and system options, then deploy the system image."))
-                    .child(TextView::new(""))
-                    .child(menu);
-                self.show(root, body);
-            }
-            Page::Target => self.show(root, self.target_view()),
-            Page::Identity => {
-                let body = self.identity.view();
-                self.show(root, body);
-            }
-            Page::Timezone => self.show(root, self.zones.view()),
-            Page::Options => self.show(root, self.options_view()),
-            Page::Review => self.show(root, self.review_view()),
-            Page::Install => {
-                if let Some(install) = &self.installation {
-                    self.show(root, install.view());
-                    install.paint(root);
+            Page::Identity => self.identity.key(key),
+            Page::Timezone => self.zones.key(key),
+            Page::Target => {
+                let len = self.scan.disks.len();
+                let available = |index| self.disk_available(index);
+                if enter {
+                    widgets::selection(self.cursor, len, available).map(Action::ChooseDisk)
+                } else {
+                    if let Some(index) = widgets::navigate(key.code, self.cursor, len, available) {
+                        self.cursor = index;
+                    }
+                    None
                 }
             }
-            Page::Reboot => {
-                let mut menu = action_menu();
-                menu.add(
-                    "Reboot now — start the installed system",
-                    Some(Action::Reboot),
-                );
-                menu.add(
-                    "Open shell — inspect the result before rebooting",
-                    Some(Action::Recovery),
-                );
-                let body = LinearLayout::vertical()
-                    .child(TextView::new(format!(
-                        "{} is installed on {}.",
-                        self.config.branding.name,
-                        self.installed_drive.as_deref().unwrap_or("the target disk")
-                    )))
-                    .child(TextView::new(
-                        "Remove the installation media when rebooting.",
-                    ))
-                    .child(TextView::new("").with_name(COUNTDOWN))
-                    .child(TextView::new(""))
-                    .child(menu);
-                let body = OnEventView::new(body).on_pre_event_inner(
-                    EventTrigger::from_fn(|event| {
-                        matches!(
-                            event,
-                            Event::Char(_)
-                                | Event::CtrlChar(_)
-                                | Event::AltChar(_)
-                                | Event::Key(_)
-                                | Event::Shift(_)
-                                | Event::Mouse { .. }
-                        )
-                    }),
-                    |view, event| {
-                        Some(
-                            EventResult::with_cb(|root| Action::StopCountdown.post(root))
-                                .and(view.on_event(event.clone())),
-                        )
-                    },
-                );
-                self.show(root, body);
-                self.update_countdown(root);
+            Page::Options => {
+                let menu = self.option_menu();
+                let available = |index: usize| menu[index].1.is_some();
+                if enter || key.code == KeyCode::Char(' ') && key.kind == KeyEventKind::Press {
+                    let action =
+                        menu[widgets::selection(self.options.focus, menu.len(), available)?].1?;
+                    match (enter, action) {
+                        (true, Action::Toggle(_)) => Some(Action::Review),
+                        (true, action) | (false, action @ Action::Toggle(_)) => Some(action),
+                        _ => None,
+                    }
+                } else {
+                    if let Some(index) =
+                        widgets::navigate(key.code, self.options.focus, menu.len(), available)
+                    {
+                        self.options.focus = index;
+                    }
+                    None
+                }
             }
+            Page::Install => match key.code {
+                KeyCode::PageUp => Some(Action::Scroll(LogMotion::Older)),
+                KeyCode::PageDown => Some(Action::Scroll(LogMotion::Newer)),
+                KeyCode::Left => Some(Action::Scroll(LogMotion::Left)),
+                KeyCode::Right => Some(Action::Scroll(LogMotion::Right)),
+                KeyCode::Enter if enter => Some(Action::InstallDone),
+                _ => None,
+            },
+            Page::Welcome => menu_key(&WELCOME, &mut self.cursor, key.code, enter),
+            Page::Review => menu_key(&REVIEW, &mut self.cursor, key.code, enter),
+            Page::Reboot => menu_key(&REBOOT, &mut self.cursor, key.code, enter),
         }
     }
 
-    fn show(&self, root: &mut Cursive, body: impl View) {
-        let (title, subtitle, footer, step) = match self.page {
+    pub(super) fn draw(&self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        if !widgets::usable(area) {
+            let area = below(area, area.height.saturating_sub(2) / 2);
+            paragraph(
+                frame,
+                area,
+                "Terminal too small. Enlarge it to at least 64 columns and 20 rows.",
+                WARNING,
+            );
+            return;
+        }
+        let (title, footer, step): (Cow<'_, str>, _, _) = match self.page {
             Page::Welcome => (
-                format!("{} Installer", self.config.branding.name),
-                "Guided installation",
+                format!("{} Installer", self.config.branding.name).into(),
                 "Up/Down move   Enter select   Esc quit",
                 None,
             ),
             Page::Target => (
-                "Select Target Drive".into(),
-                "Choose the disk to erase",
+                "Target Drive".into(),
                 "Up/Down move   Enter select   Ctrl-R rescan   Esc back",
                 Some(0),
             ),
             Page::Identity => (
                 "System Identity".into(),
-                "Create the first user",
-                "Tab next field   Up/Down move   Enter continue   Esc back",
+                "Tab/Shift-Tab fields   Arrows edit   Enter continue   Esc back",
                 Some(1),
             ),
             Page::Timezone => (
-                "Select Time Zone".into(),
-                "Set the system time zone",
-                "Type to filter   Tab to list   Enter select   Esc back",
+                "Time Zone".into(),
+                "Type to filter   Tab switch focus   Enter select   Esc back",
                 Some(2),
             ),
             Page::Options => (
                 "System Options".into(),
-                "Security and power",
-                "Up/Down move   Space toggle   Enter continue   Esc back",
+                "Up/Down move   Space toggle   Enter select   Esc back",
                 Some(3),
             ),
             Page::Review => (
-                "Does this look right?".into(),
-                "Confirm before writing",
+                "Review Installation".into(),
                 "Up/Down move   Enter select   Esc back",
                 Some(4),
             ),
             Page::Install => (
-                format!("Installing {}", self.config.branding.name),
-                "Installation progress",
-                "PgUp/PgDn scroll log   Esc back/cancel",
+                format!("Installing {}", self.config.branding.name).into(),
+                "PgUp/PgDn ↑↓   Left/Right ↔   Esc back/cancel",
                 None,
             ),
             Page::Reboot => (
-                "Install Complete".into(),
-                "Installation complete",
-                "Any key cancels the countdown   Enter select",
+                "Installation Complete".into(),
+                "Any key stops the countdown   Enter select",
                 None,
             ),
         };
-        root.add_fullscreen_layer(Chrome::new(&title, subtitle, footer, step, body));
+        let block = Block::bordered().title(Line::from(title).fg(ACCENT).bold());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let [header, body, footer_area] = Layout::vertical([
+            Constraint::Length(if step.is_some() { 2 } else { 1 }),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        if let Some(active) = step {
+            let mut rail = Vec::new();
+            for (index, text) in ["Target", "Identity", "Time zone", "Options", "Review"]
+                .into_iter()
+                .enumerate()
+            {
+                if index != 0 {
+                    rail.push(Span::raw("  ›  "));
+                }
+                rail.push(if index == active {
+                    Span::from(text).fg(ACCENT).bold()
+                } else if index < active {
+                    Span::from(text).fg(Color::Green)
+                } else {
+                    Span::from(text).fg(MUTED)
+                });
+            }
+            frame.render_widget(Line::from(rail), row(header, 0));
+        }
+        frame.render_widget(Line::from(footer).fg(MUTED), footer_area);
+        match self.page {
+            Page::Welcome => {
+                let name = self.config.branding.name.as_str();
+                let brand = match self.image.version.as_deref() {
+                    Some(version) => Cow::Owned(format!("{name} {}", terminal_text(version))),
+                    None => Cow::Borrowed(name),
+                };
+                frame.render_widget(Line::from(brand).fg(ACCENT), row(body, 0));
+                frame.render_widget(
+                    Line::from(format!("Image: {}", self.image.target)),
+                    row(body, 1),
+                );
+                menu(frame, below(body, 3), &WELCOME, self.cursor);
+            }
+            Page::Target => self.draw_target(frame, body),
+            Page::Identity => self.identity.draw(frame, body),
+            Page::Timezone => self.zones.draw(frame, body),
+            Page::Options => self.draw_options(frame, body),
+            Page::Review => self.draw_review(frame, body),
+            Page::Install => {
+                if let Some(install) = &self.installation {
+                    install.draw(frame, body);
+                }
+            }
+            Page::Reboot => {
+                frame.render_widget(
+                    Line::from(format!(
+                        "{} is installed on {}.",
+                        self.config.branding.name,
+                        self.installed_drive.as_deref().unwrap_or("the target disk")
+                    )),
+                    row(body, 0),
+                );
+                frame.render_widget(
+                    Line::from("Remove the installation media when rebooting."),
+                    row(body, 1),
+                );
+                let countdown = self.reboot_at.map_or_else(
+                    || "Automatic reboot cancelled.".into(),
+                    |deadline| {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let seconds =
+                            remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+                        format!("Automatic reboot in {seconds} seconds")
+                    },
+                );
+                frame.render_widget(Line::from(countdown).fg(ACCENT), row(body, 2));
+                menu(frame, below(body, 4), &REBOOT, self.cursor);
+            }
+        }
+        if let Some(modal) = self.modal {
+            self.draw_modal(frame, modal);
+        }
     }
 
-    fn target_view(&self) -> LinearLayout {
-        let mut layout = LinearLayout::vertical();
+    fn disk_available(&self, index: usize) -> bool {
+        let disk = &self.scan.disks[index];
+        disk.unavailable.is_none() && disk.size >= self.minimum
+    }
+
+    fn draw_target(&self, frame: &mut Frame<'_>, area: Rect) {
         if self.scan.worker.is_some() {
-            layout.add_child(TextView::new("Scanning for target disks..."));
+            frame.render_widget(Line::from("Scanning for target disks..."), row(area, 0));
         } else if let Some(error) = &self.scan.error {
-            layout.add_child(TextView::new(StyledString::styled(
+            paragraph(
+                frame,
+                area,
                 format!(
                     "Disk scan failed: {}. Press Ctrl-R to retry.",
                     terminal_text(error)
                 ),
                 ERROR,
-            )));
+            );
         } else if self.scan.disks.is_empty() {
-            layout.add_child(TextView::new(
-                "No target disks found. Press Ctrl-R to rescan.",
-            ));
+            frame.render_widget(
+                Line::from("No target disks found. Press Ctrl-R to rescan."),
+                row(area, 0),
+            );
         } else {
-            layout.add_child(TextView::new("Everything on the selected disk is erased. Disks in use are shown but cannot be selected."));
-            layout.add_child(TextView::new(""));
-            let mut menu = action_menu();
-            for (index, disk) in self.scan.disks.iter().enumerate() {
-                let reason = disk.unavailable.as_deref().map(terminal_text).or_else(|| {
-                    (disk.size < self.minimum).then(|| format!("needs {}", size(self.minimum)))
-                });
-                let mut row = format!(
-                    "{}   {:>10}   {:<5} {}",
+            paragraph(
+                frame,
+                Rect { height: 2, ..area },
+                "Everything on the selected disk is erased. Disks in use cannot be selected.",
+                WARNING,
+            );
+            let len = self.scan.disks.len();
+            let selected = widgets::selection(self.cursor, len, |index| self.disk_available(index));
+            widgets::rows(frame, below(area, 3), len, selected, |index| {
+                let disk = &self.scan.disks[index];
+                let mut text = format!(
+                    "{}  {:>10}  {}  {}",
                     terminal_text(&disk.path.to_string_lossy()),
                     size(disk.size),
                     terminal_text(disk.transport.as_deref().unwrap_or("-")),
                     terminal_text(&disk.model)
                 );
-                if let Some(ref reason) = reason {
-                    row.push_str(" — ");
-                    row.push_str(reason);
+                if let Some(reason) = disk.unavailable.as_deref().map(terminal_text).or_else(|| {
+                    (disk.size < self.minimum).then(|| format!("needs {}", size(self.minimum)))
+                }) {
+                    text.push_str(" — ");
+                    text.push_str(&reason);
+                    Line::from(text).fg(MUTED)
+                } else {
+                    Line::from(text)
                 }
-                menu.add(row, reason.is_none().then_some(Action::ChooseDisk(index)));
-            }
-            if let Some(index) = self.target {
-                menu.select(index);
-            }
-            layout.add_child(menu.scrollable().full_screen());
+            });
         }
-        layout
     }
 
-    fn options_view(&self) -> LinearLayout {
-        let mut menu = Menu::new(|root, action: &Action| match action {
-            Action::Toggle(_) => Action::Review.post(root),
-            action => action.post(root),
-        });
+    fn option_menu(&self) -> Vec<(Cow<'static, str>, Option<Action>)> {
         let options = &self.options;
-        let secure = match &options.firmware {
-            Ok(Some(true)) => {
-                if options.enroll {
-                    format!(
-                        "{} will enroll its own Secure Boot keys.",
-                        self.config.branding.name
-                    )
-                } else {
-                    String::new()
-                }
-            }
-            Ok(Some(false)) => "Setup Mode is off; Secure Boot keys cannot be enrolled.".into(),
-            Ok(None) => "Firmware Setup Mode could not be detected.".into(),
-            Err(error) => format!(
-                "Firmware Setup Mode unavailable: {}",
-                terminal_text(&format!("{error:#}"))
-            ),
-        };
-        menu.add(
-            format!(
-                "[{}] Secure Boot — enroll firmware keys{}",
-                check(options.enroll),
-                if options.setup_mode() {
-                    ""
-                } else {
-                    " (unavailable)"
-                }
-            ),
-            options
-                .setup_mode()
-                .then_some(Action::Toggle(BootOption::SecureBoot)),
-        );
         let fits = self.disk().is_some_and(|disk| options.fits(disk.size));
         let swap_note = match &options.swap {
             Ok(_) if fits => String::new(),
             Ok(plan) => format!(" (needs {} disk)", size(plan.required)),
-            Err(error) => format!(" (unavailable: {})", terminal_text(&error.to_string())),
+            Err(_) => " (unavailable)".into(),
         };
-        menu.add(
-            format!(
-                "[{}] Hibernate — enable disk-backed resume{swap_note}",
-                check(options.selected_swap().is_some())
+        let mut rows = vec![
+            (
+                format!(
+                    "[{}] Secure Boot — enroll firmware keys{}",
+                    check(options.enroll),
+                    if options.setup_mode() {
+                        ""
+                    } else {
+                        " (unavailable)"
+                    }
+                )
+                .into(),
+                options
+                    .setup_mode()
+                    .then_some(Action::Toggle(BootOption::SecureBoot)),
             ),
-            fits.then_some(Action::Toggle(BootOption::Hibernate)),
-        );
-        menu.add("Continue — proceed to review", Some(Action::Review));
+            (
+                format!(
+                    "[{}] Hibernate — enable disk-backed resume{swap_note}",
+                    check(options.selected_swap().is_some())
+                )
+                .into(),
+                fits.then_some(Action::Toggle(BootOption::Hibernate)),
+            ),
+            ("Continue — proceed to review".into(), Some(Action::Review)),
+        ];
         if !options.setup_mode() {
-            menu.add(
-                "Reboot to firmware settings — enter Setup Mode",
-                Some(Action::Firmware),
-            );
+            rows.push(("Reboot to firmware settings".into(), Some(Action::Firmware)));
         }
-        menu.add("Back — return to the time zone", Some(Action::Back));
-        menu.select(options.focus);
-        let menu =
-            OnEventView::new(menu.with_name(OPTIONS)).on_pre_event(Event::Char(' '), |root| {
-                if let Some(Action::Toggle(option)) = root
-                    .call_on_name(OPTIONS, |menu: &mut Menu<Action>| menu.value().copied())
-                    .flatten()
-                {
-                    Action::Toggle(option).post(root);
-                }
-            });
-        LinearLayout::vertical()
-            .child(TextView::new(
-                "Toggle options with Space, then press Enter to continue.",
-            ))
-            .child(TextView::new(StyledString::styled(secure, WARNING)))
-            .child(TextView::new(""))
-            .child(menu.scrollable().full_height())
+        rows.push(("Back — return to the time zone".into(), Some(Action::Back)));
+        rows
     }
 
-    fn review_view(&self) -> impl View + use<> {
-        let mut menu = action_menu();
-        menu.add("Back — return to Options", Some(Action::Back));
-        menu.add(
-            StyledString::styled("Start installation — erases the target disk", WARNING),
-            Some(Action::Install),
-        );
-        let mut layout = LinearLayout::vertical()
-            .child(TextView::new(StyledString::styled(
-                "Nothing has been written yet. Starting the installation erases the target disk.",
-                WARNING,
-            )))
-            .child(TextView::new(""));
-        if let Some(disk) = self.disk() {
-            layout.add_child(field(
-                "Target disk",
-                TextView::new(terminal_text(&disk.path.to_string_lossy())),
-            ));
-            layout.add_child(field(
-                "Disk model",
-                TextView::new(terminal_text(&disk.model)),
-            ));
-            layout.add_child(field("Capacity", TextView::new(size(disk.size))));
-        }
-        let hibernate = match self.options.selected_swap() {
-            Some(bytes) => format!("Enabled ({} swap partition)", size(bytes.get())),
-            None => "Disabled (zram)".into(),
+    fn draw_options(&self, frame: &mut Frame<'_>, area: Rect) {
+        let note = match &self.options.firmware {
+            Ok(Some(true)) if self.options.enroll => format!(
+                "{} will enroll its own Secure Boot keys.",
+                self.config.branding.name
+            )
+            .into(),
+            Ok(Some(true)) => Cow::Borrowed("Secure Boot enrollment is off."),
+            Ok(Some(false)) => "To enroll Secure Boot keys, put the firmware in Setup Mode.".into(),
+            Ok(None) => "Firmware Setup Mode could not be detected.".into(),
+            Err(error) => format!(
+                "Firmware Setup Mode unavailable: {}",
+                terminal_text(&format!("{error:#}"))
+            )
+            .into(),
         };
-        let language = LOCALES
-            .iter()
-            .find(|(_, id)| *id == self.identity.locale)
-            .map_or_else(
-                || self.identity.locale.clone(),
-                |(name, id)| format!("{name} ({id})"),
+        paragraph(frame, Rect { height: 2, ..area }, note, WARNING);
+        let menu = self.option_menu();
+        let selected = widgets::selection(self.options.focus, menu.len(), |index| {
+            menu[index].1.is_some()
+        });
+        widgets::rows(frame, below(area, 3), menu.len(), selected, |index| {
+            let (text, action) = &menu[index];
+            let line = Line::from(text.as_ref());
+            if action.is_none() {
+                line.fg(MUTED)
+            } else {
+                line
+            }
+        });
+        if let Err(error) = &self.options.swap {
+            paragraph(
+                frame,
+                below(area, 9),
+                format!(
+                    "Hibernate unavailable: {}",
+                    terminal_text(&error.to_string())
+                ),
+                WARNING,
             );
-        for (label, value) in [
-            ("Hostname", self.identity.hostname.as_str()),
-            ("User name", self.identity.username.as_str()),
+        }
+    }
+
+    fn draw_review(&self, frame: &mut Frame<'_>, area: Rect) {
+        frame.render_widget(
+            Line::from("Nothing has been written yet. Starting erases the target disk.")
+                .fg(WARNING),
+            row(area, 0),
+        );
+        let identity = &self.config.identity;
+        let hibernate = self.options.selected_swap().map_or_else(
+            || "Disabled (zram)".into(),
+            |bytes| format!("Enabled ({} swap)", size(bytes.get())),
+        );
+        let (target, model) = self.disk().map_or_else(
+            || (String::new(), String::new()),
+            |disk| {
+                (
+                    format!(
+                        "{} ({})",
+                        terminal_text(&disk.path.to_string_lossy()),
+                        size(disk.size)
+                    ),
+                    terminal_text(&disk.model),
+                )
+            },
+        );
+        for (index, (name, value)) in [
+            ("Target disk", target.as_str()),
+            ("Disk model", &model),
+            ("Hostname", self.identity.hostname.value().trim()),
+            ("User name", self.identity.username.value().trim()),
             ("Shell", self.identity.shell),
-            ("Language", &language),
-            ("Keyboard", &self.config.identity.keymap),
-            ("Time zone", &self.config.identity.timezone),
+            ("Language", self.identity.locale_label().as_ref()),
+            (
+                "Keyboard / zone",
+                &format!("{} / {}", identity.keymap, identity.timezone),
+            ),
             (
                 "Secure Boot",
                 if self.options.enroll {
-                    "Enabled"
+                    "Enroll keys"
                 } else {
-                    "Disabled"
+                    "Do not enroll keys"
                 },
             ),
             ("Hibernate", &hibernate),
-        ] {
-            layout.add_child(field(label, TextView::new(value)));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rect = label(frame, row(area, index as u16 + 1), name, false);
+            frame.render_widget(Line::from(value), rect);
         }
-        layout.child(TextView::new("")).child(menu).scrollable()
+        widgets::rows(
+            frame,
+            below(area, 11),
+            REVIEW.len(),
+            Some(self.cursor),
+            |index| {
+                let line = Line::from(REVIEW[index].0);
+                if index == 1 { line.fg(WARNING) } else { line }
+            },
+        );
     }
 
-    pub(super) fn show_modal(&mut self, root: &mut Cursive, modal: Modal) {
-        if self.modal.is_some() {
-            return;
-        }
-        let (title, body, no, yes) = match modal {
+    fn draw_modal(&self, frame: &mut Frame<'_>, modal: Modal) {
+        let (title, text, buttons) = match modal {
             Modal::Erase => {
-                let Some(disk) = self.disk() else { return };
-                (
-                    "Wipe target disk?",
-                    format!(
-                        "All data on {} will be destroyed when you start installation. Nothing will be written yet.",
-                        terminal_text(&disk.path.to_string_lossy())
-                    ),
-                    "No",
-                    "Yes",
-                )
+                let disk = self.disk().map_or_else(
+                    || "the target disk".into(),
+                    |disk| terminal_text(&disk.path.to_string_lossy()),
+                );
+                ("Wipe target disk?", format!("All data on {disk} will be destroyed when you start installation. Nothing will be written yet.").into(), ["No", "Yes"])
             }
             Modal::Reboot => (
                 "Reboot now?",
                 "The machine will reboot immediately.".into(),
-                "No",
-                "Yes",
+                ["No", "Yes"],
             ),
             Modal::Firmware => (
                 "Reboot to firmware settings?",
                 "The machine will reboot into the firmware setup menu.".into(),
-                "No",
-                "Yes",
+                ["No", "Yes"],
             ),
             Modal::Cancel => (
                 "Cancel installation?",
                 "The installer will stop before writing to the target drive.".into(),
-                "No",
-                "Yes",
+                ["No", "Yes"],
             ),
             Modal::Failure => (
                 "Installation failed",
-                self.installation
-                    .as_ref()
-                    .and_then(|install| install.error())
-                    .unwrap_or("Installation could not start.")
-                    .to_owned(),
-                "View log",
-                "Back to start",
+                Cow::Borrowed(
+                    self.installation
+                        .as_ref()
+                        .and_then(|install| install.error())
+                        .unwrap_or("Installation could not start."),
+                ),
+                ["View log", "Back to start"],
             ),
         };
-        self.modal = Some(modal);
-        root.add_layer(
-            Dialog::around(
-                TextView::new(body)
-                    .scrollable()
-                    .max_height(7)
-                    .fixed_width(52),
-            )
-            .title(title)
-            .button(no, |root| Action::Back.post(root))
-            .button(yes, |root| Action::Confirm.post(root)),
-        );
-    }
-
-    pub(super) fn close_modal(&mut self, root: &mut Cursive) {
-        if self.modal.take().is_some() {
-            root.pop_layer();
-        }
-    }
-
-    pub(super) fn update_countdown(&self, root: &mut Cursive) {
-        let message = self.reboot_at.map_or_else(
-            || "Automatic reboot cancelled.".into(),
-            |deadline| {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-                format!("Automatic reboot in {seconds} seconds")
-            },
-        );
-        root.call_on_name(COUNTDOWN, |label: &mut TextView| {
-            label.set_content(StyledString::styled(message, ACCENT));
-        });
+        let area = frame
+            .area()
+            .centered(Constraint::Length(58), Constraint::Length(10));
+        frame.render_widget(Clear, area);
+        let block = Block::bordered().title(Line::from(title).fg(WARNING).bold());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let [text_area, actions] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        paragraph(frame, text_area, text, Color::Reset);
+        let buttons = buttons
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, button)| {
+                [
+                    Span::raw("  "),
+                    if index == usize::from(self.modal_confirm) {
+                        Span::styled(button, HIGHLIGHT)
+                    } else {
+                        Span::raw(button)
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Line::from(buttons), actions);
     }
 }
 
-pub(super) fn option_focus(root: &mut Cursive) -> usize {
-    root.call_on_name(OPTIONS, |menu: &mut Menu<Action>| menu.selected())
-        .flatten()
-        .unwrap_or_default()
+fn cycle(index: usize, len: usize, key: KeyCode) -> usize {
+    if matches!(key, KeyCode::Left | KeyCode::Up) {
+        (index + len - 1) % len
+    } else {
+        (index + 1) % len
+    }
 }
 
-fn action_menu() -> Menu<Action> {
-    Menu::new(|root, action: &Action| action.post(root))
+fn menu_key(
+    menu: &[(&str, Action)],
+    cursor: &mut usize,
+    key: KeyCode,
+    enter: bool,
+) -> Option<Action> {
+    if enter {
+        return menu.get(*cursor).map(|row| row.1);
+    }
+    if let Some(index) = widgets::navigate(key, *cursor, menu.len(), |_| true) {
+        *cursor = index;
+    }
+    None
 }
 
-fn field(label: &str, contents: impl View) -> LinearLayout {
-    LinearLayout::horizontal()
-        .child(TextView::new(label).fixed_width(17))
-        .child(contents)
+fn menu(frame: &mut Frame<'_>, area: Rect, menu: &[(&str, Action)], selected: usize) {
+    widgets::rows(frame, area, menu.len(), Some(selected), |index| {
+        Line::from(menu[index].0)
+    });
 }
 
-fn selection<T: Send + Sync + 'static>(root: &mut Cursive, name: &str) -> Option<Arc<T>> {
-    root.call_on_name(name, |view: &mut SelectView<T>| view.selection())
-        .flatten()
+fn label(frame: &mut Frame<'_>, area: Rect, name: &str, focused: bool) -> Rect {
+    let [label, value] =
+        Layout::horizontal([Constraint::Length(17), Constraint::Min(0)]).areas(area);
+    let mut line = Line::from(name);
+    if focused {
+        line = line.fg(ACCENT).bold();
+    }
+    frame.render_widget(line, label);
+    value
 }
 
-fn edit_value(root: &mut Cursive, name: &str) -> String {
-    root.call_on_name(name, |view: &mut EditView| view.get_content().to_string())
-        .unwrap_or_default()
+fn row(area: Rect, index: u16) -> Rect {
+    let area = below(area, index);
+    Rect {
+        height: area.height.min(1),
+        ..area
+    }
+}
+
+fn below(area: Rect, rows: u16) -> Rect {
+    let rows = rows.min(area.height);
+    Rect {
+        y: area.y + rows,
+        height: area.height - rows,
+        ..area
+    }
+}
+
+fn paragraph<'a>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    text: impl Into<ratatui::text::Text<'a>>,
+    color: Color,
+) {
+    frame.render_widget(
+        Paragraph::new(text).fg(color).wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 fn check(checked: bool) -> char {

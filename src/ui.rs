@@ -5,7 +5,7 @@ mod installation;
 mod pages;
 mod widgets;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Stdout};
 use std::num::NonZeroU64;
 use std::process::Command;
 use std::sync::Arc;
@@ -14,13 +14,22 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use cursive::event::{Event, Key};
-use cursive::theme::{BaseColor, Color, PaletteColor, Theme};
-use cursive::{Cursive, CursiveRunner};
 use nix::sys::reboot::{RebootMode, reboot};
 use nix::unistd::sync;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::terminal::{
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::crossterm::{
+    cursor::Show,
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+};
+use ratatui::layout::Rect;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::{SigId, low_level::unregister};
+
 use zeroize::Zeroizing;
 
 use crate::config::Config;
@@ -62,16 +71,7 @@ enum Action {
     Review,
     Install,
     InstallDone,
-    Scroll(bool),
-    StopCountdown,
-}
-
-impl Action {
-    fn post(self, root: &mut Cursive) {
-        if let Some(queue) = root.user_data::<Vec<Action>>() {
-            queue.push(self);
-        }
-    }
+    Scroll(installation::LogMotion),
 }
 
 #[derive(Clone, Copy)]
@@ -202,6 +202,8 @@ struct Wizard {
     token: Arc<Zeroizing<String>>,
     page: Page,
     modal: Option<Modal>,
+    modal_confirm: bool,
+    cursor: usize,
     scan: DiskScan,
     minimum: u64,
     target: Option<usize>,
@@ -259,18 +261,21 @@ impl Wizard {
         let minimum = config.minimum_bytes()?;
         let identity = IdentityDraft::new(&config);
         let zones = Zones::new(&config.identity.timezone)?;
+        let options = BootOptions::new(minimum);
         Ok(Self {
             config: Arc::new(config),
             image: Arc::new(image),
             token: Arc::new(token),
             page: Page::Welcome,
             modal: None,
+            modal_confirm: false,
+            cursor: 0,
             scan: DiskScan::default(),
             minimum,
             target: None,
             identity,
             zones,
-            options: BootOptions::new(minimum),
+            options,
             installation: None,
             installed_drive: None,
             reboot_at: None,
@@ -283,86 +288,148 @@ impl Wizard {
             "the installer needs an interactive terminal"
         );
         let signals = Signals::register()?;
-        let mut root = Cursive::new();
-        let mut theme = Theme {
-            shadow: false,
-            ..Theme::default()
+        let mut screen = Screen {
+            needs_restore: false,
         };
-        theme.palette[PaletteColor::Background] = Color::Dark(BaseColor::Black);
-        theme.palette[PaletteColor::View] = Color::Dark(BaseColor::Black);
-        theme.palette[PaletteColor::Primary] = Color::TerminalDefault;
-        theme.palette[PaletteColor::TitlePrimary] = widgets::ACCENT;
-        theme.palette[PaletteColor::Highlight] = Color::Dark(BaseColor::Cyan);
-        root.set_theme(theme);
-        root.set_user_data(Vec::<Action>::new());
-        root.set_fps(10);
-        for event in [Event::CtrlChar('c'), Event::Exit] {
-            root.clear_global_callbacks(event.clone());
-            root.add_global_callback(event, |root| Action::Interrupt.post(root));
+        let result = {
+            let mut terminal = screen.enter()?;
+            self.event_loop(&mut terminal, &signals)
+        };
+        let restored = screen.leave();
+        match result {
+            Ok(exit) => restored.map(|()| exit),
+            Err(error) => Err(error),
         }
-        root.add_global_callback(Key::Esc, |root| Action::Back.post(root));
-        root.add_global_callback(Event::CtrlChar('r'), |root| Action::Refresh.post(root));
-        self.render(&mut root);
-        let backend =
-            cursive::backends::crossterm::Backend::init().context("open full-screen terminal")?;
-        let mut runner = CursiveRunner::new(root, backend);
+    }
+
+    fn event_loop(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        signals: &Signals,
+    ) -> Result<Exit> {
+        let mut dirty = true;
+        let mut area = Rect::default();
+        let mut last_countdown = None;
         loop {
-            runner.step();
-            let actions = runner
-                .user_data::<Vec<Action>>()
-                .map(std::mem::take)
-                .unwrap_or_default();
-            if signals.raised.load(Ordering::Relaxed) && !self.installation_running() {
+            let interrupted = signals.raised.load(Ordering::Relaxed);
+            if interrupted && !self.installation_running() {
                 return Ok(Exit::Quit);
             }
-            for action in actions {
-                let size = runner.screen_size();
-                if (size.x < widgets::MIN_SIZE.x || size.y < widgets::MIN_SIZE.y)
-                    && !matches!(action, Action::Back | Action::Interrupt)
-                {
-                    continue;
-                }
-                let before = (self.page, self.modal);
-                if let Some(exit) = self.handle(&mut runner, action)? {
-                    return Ok(exit);
-                }
-                // Actions queued by the previous screen cannot apply to the next one.
-                if before != (self.page, self.modal) {
-                    break;
-                }
+            dirty |= self.poll_install(interrupted);
+            dirty |= self.scan.update() && self.page == Page::Target;
+            if let Some(deadline) = self.reboot_at {
+                let seconds = deadline.saturating_duration_since(Instant::now()).as_secs();
+                dirty |= last_countdown.replace(seconds) != Some(seconds);
             }
-            self.poll_install(&mut runner, &signals);
-            if self.scan.update() && self.page == Page::Target && self.modal.is_none() {
-                self.render(&mut runner);
+            if dirty {
+                terminal
+                    .draw(|frame| {
+                        area = frame.area();
+                        self.draw(frame);
+                    })
+                    .context("draw installer")?;
+                dirty = false;
             }
-            if self.page == Page::Reboot {
-                if self
-                    .reboot_at
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    return Ok(Exit::Reboot);
+            let poll_interval = Duration::from_millis(100);
+            let timeout = self.reboot_at.map_or(poll_interval, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(poll_interval)
+            });
+            if event::poll(timeout).context("poll installer terminal")? {
+                match event::read().context("read installer terminal")? {
+                    Event::Resize(..) => dirty = true,
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        if self.reboot_at.take().is_some() {
+                            last_countdown = None;
+                        }
+                        if let Some(action) = self.key(key, area)
+                            && let Some(exit) = self.handle(action, area.height)?
+                        {
+                            return Ok(exit);
+                        }
+                        dirty = true;
+                    }
+                    _ => (),
                 }
-                self.update_countdown(&mut runner);
+            } else if self
+                .reboot_at
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Ok(Exit::Reboot);
+            }
+            // Process pending input before releasing the disk-write gate.
+            if !dirty
+                && widgets::usable(area)
+                && self.modal.is_none()
+                && !signals.raised.load(Ordering::Relaxed)
+                && let Some(install) = &mut self.installation
+            {
+                dirty = install.grant_write();
             }
         }
     }
 
-    fn handle(&mut self, root: &mut Cursive, action: Action) -> Result<Option<Exit>> {
+    fn key(&mut self, key: KeyEvent, area: Rect) -> Option<Action> {
+        if key.modifiers == KeyModifiers::CONTROL && key.kind == KeyEventKind::Press {
+            return match key.code {
+                KeyCode::Char('c') => Some(Action::Interrupt),
+                KeyCode::Char('r') if widgets::usable(area) => Some(Action::Refresh),
+                _ => None,
+            };
+        }
+        if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press {
+            return Some(Action::Back);
+        }
+        if !widgets::usable(area) || !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            return None;
+        }
+        if self.modal.is_some() {
+            if key.kind == KeyEventKind::Press {
+                match key.code {
+                    KeyCode::Left | KeyCode::Up => self.modal_confirm = false,
+                    KeyCode::Right | KeyCode::Down => self.modal_confirm = true,
+                    KeyCode::Tab | KeyCode::BackTab => self.modal_confirm = !self.modal_confirm,
+                    KeyCode::Enter => {
+                        return Some(if self.modal_confirm {
+                            Action::Confirm
+                        } else {
+                            Action::Back
+                        });
+                    }
+                    _ => (),
+                }
+            }
+            None
+        } else {
+            self.page_key(key)
+        }
+    }
+
+    fn handle(&mut self, action: Action, height: u16) -> Result<Option<Exit>> {
         let action = if matches!(action, Action::Interrupt) && self.installation_running() {
             Action::Back
         } else {
             action
         };
+        if matches!(action, Action::Interrupt) {
+            return Ok(Some(Exit::Quit));
+        }
         if let Some(modal) = self.modal {
             match action {
-                Action::Back => self.close_modal(root),
+                Action::Back => {
+                    self.modal = None;
+                    if modal == Modal::Erase {
+                        self.target = None;
+                    }
+                }
                 Action::Confirm => {
-                    self.close_modal(root);
+                    self.modal = None;
                     match modal {
-                        Modal::Erase => self.goto(root, Page::Identity),
+                        Modal::Erase => self.goto(Page::Identity),
                         Modal::Reboot => return Ok(Some(Exit::Reboot)),
                         Modal::Firmware => return Ok(Some(Exit::Firmware)),
-                        Modal::Failure => self.goto(root, Page::Welcome),
+                        Modal::Failure => self.goto(Page::Welcome),
                         Modal::Cancel => {
                             if let Some(install) = &mut self.installation {
                                 install.cancel();
@@ -375,22 +442,21 @@ impl Wizard {
             return Ok(None);
         }
         match action {
-            Action::Interrupt => return Ok(Some(Exit::Quit)),
             Action::Recovery => return Ok(Some(Exit::Recovery)),
-            Action::RequestReboot => self.show_modal(root, Modal::Reboot),
+            Action::RequestReboot => self.show_modal(Modal::Reboot),
             Action::Reboot => return Ok(Some(Exit::Reboot)),
-            Action::Firmware => self.show_modal(root, Modal::Firmware),
+            Action::Firmware => self.show_modal(Modal::Firmware),
             Action::Start => {
                 self.target = None;
                 self.zones.reset_filter();
                 self.options = BootOptions::new(self.minimum);
                 self.scan.refresh();
-                self.goto(root, Page::Target);
+                self.goto(Page::Target);
             }
             Action::Refresh if self.page == Page::Target => {
                 self.target = None;
+                self.cursor = 0;
                 self.scan.refresh();
-                self.render(root);
             }
             Action::ChooseDisk(index) if self.page == Page::Target => {
                 let Some(disk) = self.scan.disks.get(index) else {
@@ -405,62 +471,58 @@ impl Wizard {
                 {
                     plan.enabled = false;
                 }
-                self.show_modal(root, Modal::Erase);
+                self.show_modal(Modal::Erase);
             }
-            Action::Identity if self.page == Page::Identity => {
-                if let Err(error) = self.identity.validate(root) {
-                    self.identity.show_error(root, &error.to_string());
-                } else {
-                    self.goto(root, Page::Timezone);
-                }
-            }
+            Action::Identity if self.page == Page::Identity => match self.identity.validate() {
+                Ok(()) => self.goto(Page::Timezone),
+                Err(error) => self.identity.error = Some(error.to_string()),
+            },
             Action::Zone if self.page == Page::Timezone => {
-                if let Some(zone) = self.zones.selected(root) {
+                if let Some(zone) = self.zones.selected() {
                     Arc::make_mut(&mut self.config).identity.timezone = zone.to_owned();
-                    self.goto(root, Page::Options);
+                    self.goto(Page::Options);
                 }
             }
-            Action::Toggle(option) if self.page == Page::Options => {
-                self.options.focus = pages::option_focus(root);
-                match option {
-                    BootOption::SecureBoot if self.options.setup_mode() => {
-                        self.options.enroll = !self.options.enroll
-                    }
-                    BootOption::Hibernate => {
-                        if let Some(capacity) = self.disk().map(|disk| disk.size)
-                            && let Ok(plan) = &mut self.options.swap
-                            && capacity >= plan.required
-                        {
-                            plan.enabled = !plan.enabled;
-                        }
-                    }
-                    _ => (),
+            Action::Toggle(option) if self.page == Page::Options => match option {
+                BootOption::SecureBoot if self.options.setup_mode() => {
+                    self.options.enroll = !self.options.enroll
                 }
-                self.render(root);
-            }
-            Action::Review if self.page == Page::Options => self.goto(root, Page::Review),
-            Action::Install if self.page == Page::Review => self.start_install(root)?,
+                BootOption::Hibernate => {
+                    if let Some(capacity) = self.disk().map(|disk| disk.size)
+                        && let Ok(plan) = &mut self.options.swap
+                        && capacity >= plan.required
+                    {
+                        plan.enabled = !plan.enabled;
+                    }
+                }
+                _ => (),
+            },
+            Action::Review if self.page == Page::Options => self.goto(Page::Review),
+            Action::Install if self.page == Page::Review => self.start_install()?,
             Action::InstallDone if self.page == Page::Install && !self.installation_running() => {
-                self.goto(root, Page::Welcome)
+                self.goto(Page::Welcome);
             }
             Action::Back => match self.page {
                 Page::Welcome => return Ok(Some(Exit::Quit)),
-                Page::Target => self.goto(root, Page::Welcome),
+                Page::Target => self.goto(Page::Welcome),
                 Page::Install => match &mut self.installation {
                     Some(install) if install.running() && install.can_cancel() => {
-                        self.show_modal(root, Modal::Cancel)
+                        self.show_modal(Modal::Cancel)
                     }
                     Some(install) if install.running() => install.notify_committed(),
-                    _ => self.goto(root, Page::Welcome),
+                    _ => self.goto(Page::Welcome),
                 },
-                Page::Identity => self.goto(root, Page::Target),
-                Page::Timezone => self.goto(root, Page::Identity),
-                Page::Options => self.goto(root, Page::Timezone),
-                Page::Review => self.goto(root, Page::Options),
+                Page::Identity => self.goto(Page::Target),
+                Page::Timezone => self.goto(Page::Identity),
+                Page::Options => self.goto(Page::Timezone),
+                Page::Review => self.goto(Page::Options),
                 Page::Reboot => self.reboot_at = None,
             },
-            Action::StopCountdown => self.reboot_at = None,
-            Action::Scroll(up) if self.page == Page::Install => Installation::scroll(root, up),
+            Action::Scroll(motion) if self.page == Page::Install => {
+                if let Some(install) = &mut self.installation {
+                    install.scroll(motion, height);
+                }
+            }
             _ => (),
         }
         Ok(None)
@@ -476,21 +538,53 @@ impl Wizard {
         self.target.and_then(|index| self.scan.disks.get(index))
     }
 
-    fn goto(&mut self, root: &mut Cursive, page: Page) {
-        match self.page {
-            Page::Identity => self.identity.save(root),
-            Page::Timezone => self.zones.save(root),
-            Page::Options => self.options.focus = pages::option_focus(root),
-            _ => (),
-        }
+    fn goto(&mut self, page: Page) {
         if self.page == Page::Install {
             self.installation = None;
         }
         if page == Page::Welcome {
             self.identity.clear_passwords();
         }
+        self.cursor = if page == Page::Target {
+            self.target.unwrap_or_default()
+        } else {
+            0
+        };
         self.page = page;
-        self.render(root);
+    }
+
+    fn show_modal(&mut self, modal: Modal) {
+        self.modal = Some(modal);
+        self.modal_confirm = false;
+    }
+}
+
+struct Screen {
+    needs_restore: bool,
+}
+
+impl Screen {
+    fn enter(&mut self) -> Result<Terminal<CrosstermBackend<Stdout>>> {
+        enable_raw_mode().context("enable terminal raw mode")?;
+        self.needs_restore = true;
+        execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))
+            .context("enter alternate screen")?;
+        Terminal::new(CrosstermBackend::new(io::stdout())).context("open full-screen terminal")
+    }
+
+    fn leave(&mut self) -> Result<()> {
+        let screen = execute!(io::stdout(), Show, LeaveAlternateScreen);
+        let raw = disable_raw_mode();
+        self.needs_restore = screen.is_err() || raw.is_err();
+        screen.and(raw).context("restore installer terminal")
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if self.needs_restore {
+            let _ = self.leave();
+        }
     }
 }
 

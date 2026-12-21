@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) Opinsys Oy 2026
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
@@ -11,14 +12,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use cursive::Cursive;
-use cursive::event::{Event, Key};
-use cursive::theme::{BaseColor, Color};
-use cursive::utils::markup::StyledString;
-use cursive::view::{Nameable, Resizable, ScrollStrategy, Scrollable, View};
-use cursive::views::{
-    LinearLayout, OnEventView, Panel, ProgressBar, ScrollView, SelectView, TextView,
-};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Gauge, Paragraph, Wrap};
+
 use zeroize::Zeroizing;
 
 use crate::config::Config;
@@ -28,15 +27,12 @@ use crate::system::{Log, RUN};
 
 use super::pages::terminal_text;
 use super::widgets::{ACCENT, ERROR, MUTED, WARNING};
-use super::{Action, Modal, Page, REBOOT_DELAY, Signals, Wizard};
+use super::{Modal, Page, REBOOT_DELAY, Wizard};
 
-const STATUS: &str = "install-status";
-const HEADER: &str = "install-header";
-const PROGRESS: &str = "install-progress";
-const STEPS: &str = "install-steps";
-const OUTPUT: &str = "install-output";
-const SCROLL: &str = "install-scroll";
+const STATUS_ROWS: u16 = 3;
+const LOG_OVERHEAD: u16 = 8 + STATUS_ROWS;
 const LOG_LINES: usize = 2000;
+const LOG_BYTES: usize = 128 * 1024;
 const LINE_BYTES: usize = 1024;
 
 pub(super) enum Outcome {
@@ -55,15 +51,15 @@ enum StepState {
 }
 
 impl StepState {
-    fn styled(self, number: usize, title: &str) -> StyledString {
+    fn line(self, number: usize, title: &str) -> Line<'static> {
         let (mark, color) = match self {
             Self::Waiting => ("[ ]", MUTED),
             Self::Running(_) => ("[>]", ACCENT),
-            Self::Done => ("[+]", Color::Light(BaseColor::Green)),
+            Self::Done => ("[+]", Color::LightGreen),
             Self::Skipped => ("[-]", MUTED),
             Self::Failed => ("[!]", ERROR),
         };
-        StyledString::styled(format!("{mark} {number:02} {title}"), color)
+        Line::from(format!("{mark} {number:02} {title}")).fg(color)
     }
 }
 
@@ -111,7 +107,7 @@ pub(super) struct Installation {
     worker: Option<Worker>,
     gate: Gate,
     steps: [StepState; Step::ALL.len()],
-    status_changed: bool,
+    changed: bool,
     elapsed_secs: u64,
     current: Option<usize>,
     started: Instant,
@@ -132,7 +128,7 @@ impl Installation {
                     StepState::Skipped
                 }
             }),
-            status_changed: false,
+            changed: false,
             elapsed_secs: 0,
             current: None,
             started: Instant::now(),
@@ -178,14 +174,14 @@ impl Installation {
         if self.can_cancel() {
             // Dropping a pending reply also denies permission to write.
             self.gate = Gate::Cancelled;
-            self.status_changed = true;
+            self.changed = true;
         }
     }
 
     pub(super) fn notify_committed(&mut self) {
         if matches!(self.gate, Gate::Committed) {
             self.notice = Some("The target drive can no longer be safely cancelled.");
-            self.status_changed = true;
+            self.changed = true;
         }
     }
 
@@ -195,7 +191,7 @@ impl Installation {
             .as_ref()
             .and_then(|worker| worker.updates.try_recv().ok())
         {
-            self.status_changed = true;
+            self.changed = true;
             match event {
                 Update::Step(step) => {
                     if let Some(current) = self.current {
@@ -219,7 +215,7 @@ impl Installation {
         }
     }
 
-    fn poll(&mut self, root: &mut Cursive) -> Option<Outcome> {
+    fn poll(&mut self) -> Option<Outcome> {
         // Check before draining so the final step is always included before join.
         let finished = self
             .worker
@@ -237,36 +233,27 @@ impl Installation {
                 self.finish(result)
             }
         });
-        self.refresh_output(root);
         let elapsed = self.started.elapsed().as_secs();
-        if self.status_changed || elapsed != self.elapsed_secs {
+        if self.elapsed_secs != elapsed {
             self.elapsed_secs = elapsed;
-            self.paint_header(root);
-        }
-        if self.status_changed {
-            self.paint_status(root);
-            self.status_changed = false;
+            self.changed = true;
         }
         outcome
     }
 
-    fn refresh_output(&mut self, root: &mut Cursive) {
-        if self.output.as_mut().is_some_and(Output::poll) {
-            self.paint_output(root);
-        }
-    }
-
-    fn commit(&mut self) -> Option<Sender<()>> {
+    pub(super) fn grant_write(&mut self) -> bool {
         if matches!(self.gate, Gate::Ready(_))
             && let Gate::Ready(reply) = std::mem::replace(&mut self.gate, Gate::Committed)
         {
-            return Some(reply);
+            let _ = reply.send(());
+            self.changed = true;
+            return true;
         }
-        None
+        false
     }
 
     fn finish(&mut self, result: Result<()>) -> Outcome {
-        self.status_changed = true;
+        self.changed = true;
         self.notice = None;
         match result {
             Ok(()) => {
@@ -287,121 +274,124 @@ impl Installation {
         }
     }
 
-    pub(super) fn view(&self) -> impl View + use<> {
-        let list = SelectView::<()>::new()
-            .disabled()
-            .with_name(STEPS)
-            .scrollable()
-            .fixed_width(38);
-        let log = TextView::new("Waiting for the installer to start...")
-            .with_name(OUTPUT)
-            .scrollable()
-            .scroll_strategy(ScrollStrategy::StickToBottom)
-            .with_name(SCROLL);
-        let body = LinearLayout::vertical()
-            .child(TextView::new("").with_name(HEADER))
-            .child(
-                ProgressBar::new()
-                    .with_color(Color::Dark(BaseColor::Cyan))
-                    .with_name(PROGRESS),
-            )
-            .child(TextView::new("").with_name(STATUS))
-            .child(
-                LinearLayout::horizontal()
-                    .child(Panel::new(list).title("Installation steps").full_height())
-                    .child(Panel::new(log).title("Live installation log").full_screen())
-                    .full_screen(),
-            );
-        OnEventView::new(body)
-            .on_pre_event(Key::PageUp, |root| Action::Scroll(true).post(root))
-            .on_pre_event(Key::PageDown, |root| Action::Scroll(false).post(root))
-            .on_event(Key::Enter, |root| Action::InstallDone.post(root))
-    }
-
-    pub(super) fn paint(&self, root: &mut Cursive) {
-        self.paint_header(root);
-        self.paint_status(root);
-        self.paint_output(root);
-    }
-
-    fn paint_header(&self, root: &mut Cursive) {
+    pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+        let [header, progress, status, body] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(STATUS_ROWS),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        let [steps, log] =
+            Layout::horizontal([Constraint::Max(38), Constraint::Min(24)]).areas(body);
         let elapsed = self.elapsed_secs;
         let current = self
             .current
             .map_or("Preparing installation", |index| Step::ALL[index].title());
         let index = self.current.map_or(0, |index| index + 1);
-        root.call_on_name(HEADER, |label: &mut TextView| {
-            label.set_content(format!(
+        frame.render_widget(
+            Line::from(format!(
                 "Step {index}/{}  {current}  ·  {:02}:{:02}",
                 self.steps.len(),
                 elapsed / 60,
                 elapsed % 60
-            ))
-        });
-    }
+            )),
+            header,
+        );
 
-    fn paint_status(&self, root: &mut Cursive) {
-        let (status, color) = if let Some(error) = &self.error {
-            (
-                format!(
-                    "Installation failed: {error}\nLog: {RUN}/install.log — Enter or Esc returns to start."
-                ),
-                ERROR,
-            )
+        let mut weighted_progress = 0;
+        let mut total_weight = 0;
+        for (step, state) in Step::ALL.iter().zip(self.steps) {
+            let fraction = match state {
+                StepState::Skipped => continue,
+                StepState::Done => 100,
+                StepState::Running(fraction) => fraction,
+                _ => 0,
+            };
+            let weight = step.weight();
+            weighted_progress += weight * fraction;
+            total_weight += weight;
+        }
+        let percent = weighted_progress
+            .checked_div(total_weight)
+            .unwrap_or_default();
+        frame.render_widget(
+            Gauge::default()
+                .gauge_style(Style::new().fg(ACCENT))
+                .percent(percent as u16),
+            progress,
+        );
+        let (message, color) = if let Some(error) = &self.error {
+            (format!("Installation failed: {error}\nLog: {RUN}/install.log — Enter or Esc returns to start.").into(), ERROR)
         } else if let Some(notice) = self.notice {
-            (notice.into(), WARNING)
+            (Cow::Borrowed(notice), WARNING)
         } else {
             let status = match self.gate {
                 Gate::Committed => "Writing to the target drive; cancellation is disabled.",
                 Gate::Cancelled => "Cancelling installation; waiting for preflight to stop...",
-                _ => "Esc cancels while the drive is still untouched.",
+                Gate::Ready(_) => "Preflight passed. Preparing to write to the target drive.",
+                Gate::Checking => "Esc cancels while the drive is still untouched.",
             };
             (status.into(), ACCENT)
         };
-        root.call_on_name(STATUS, |label: &mut TextView| {
-            label.set_content(StyledString::styled(status, color))
-        });
-        let mut progress = 0;
-        let mut total = 0;
-        root.call_on_name(STEPS, |list: &mut SelectView<()>| {
-            list.clear();
-            for (index, (step, state)) in Step::ALL.iter().zip(&self.steps).enumerate() {
-                list.add_item(state.styled(index + 1, step.title()), ());
-                let fraction = match state {
-                    StepState::Skipped => continue,
-                    StepState::Done => 100,
-                    StepState::Running(fraction) => *fraction,
-                    _ => 0,
-                };
-                progress += step.weight() * fraction;
-                total += step.weight();
-            }
-            list.set_selection(self.current.unwrap_or_default());
-        });
-        root.call_on_name(PROGRESS, |bar: &mut ProgressBar| {
-            bar.set_value(progress.checked_div(total).unwrap_or_default() as usize)
-        });
-    }
-
-    fn paint_output(&self, root: &mut Cursive) {
-        if let Some(output) = &self.output {
-            root.call_on_name(OUTPUT, |label: &mut TextView| {
-                label.set_content(output.text())
-            });
-        }
-    }
-
-    pub(super) fn scroll(root: &mut Cursive, up: bool) {
-        let event = root.call_on_name(
-            SCROLL,
-            |view: &mut ScrollView<cursive::views::NamedView<TextView>>| {
-                view.on_event(Event::Key(if up { Key::PageUp } else { Key::PageDown }))
-            },
+        frame.render_widget(
+            Paragraph::new(message).fg(color).wrap(Wrap { trim: true }),
+            status,
         );
-        if let Some(event) = event {
-            event.process(root);
+        let block = Block::bordered().title(" Steps ");
+        let inner = block.inner(steps);
+        frame.render_widget(block, steps);
+        let height = usize::from(inner.height);
+        let start = self
+            .current
+            .unwrap_or_default()
+            .saturating_sub(height / 2)
+            .min(self.steps.len().saturating_sub(height));
+        for (row, index) in (start..self.steps.len()).take(height).enumerate() {
+            frame.render_widget(
+                self.steps[index].line(index + 1, Step::ALL[index].title()),
+                Rect {
+                    y: inner.y + row as u16,
+                    height: 1,
+                    ..inner
+                },
+            );
+        }
+        let block = Block::bordered().title(" Live installation log ");
+        let inner = block.inner(log);
+        frame.render_widget(block, log);
+        if let Some(output) = &self.output {
+            output.draw(frame, inner);
         }
     }
+
+    pub(super) fn scroll(&mut self, motion: LogMotion, height: u16) {
+        if let Some(output) = &mut self.output {
+            match motion {
+                LogMotion::Older | LogMotion::Newer => {
+                    let rows = usize::from(height.saturating_sub(LOG_OVERHEAD)).max(1);
+                    let limit = output.row_count().saturating_sub(rows);
+                    let back = output.back.min(limit);
+                    output.back = if matches!(motion, LogMotion::Older) {
+                        (back + rows).min(limit)
+                    } else {
+                        back.saturating_sub(rows)
+                    };
+                }
+                LogMotion::Left => output.left = output.left.saturating_sub(16),
+                LogMotion::Right => output.left = (output.left + 16).min(LINE_BYTES as u16 - 16),
+            }
+            self.changed = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LogMotion {
+    Older,
+    Newer,
+    Left,
+    Right,
 }
 
 impl Drop for Installation {
@@ -426,6 +416,9 @@ struct Output {
     file: File,
     offset: u64,
     lines: VecDeque<String>,
+    bytes: usize,
+    back: usize,
+    left: u16,
     pending: Vec<u8>,
     error: Option<String>,
 }
@@ -436,7 +429,10 @@ impl Output {
             file,
             offset,
             lines: VecDeque::new(),
-            pending: Vec::new(),
+            bytes: 0,
+            back: 0,
+            left: 0,
+            pending: Vec::with_capacity(LINE_BYTES),
             error: None,
         }
     }
@@ -450,24 +446,18 @@ impl Output {
             Ok(0) => false,
             Ok(count) => {
                 self.offset += count as u64;
+                let mut changed = false;
                 for chunk in buf[..count].split_inclusive(|byte| *byte == b'\n') {
-                    let end = chunk.ends_with(b"\n");
-                    let line = if end {
-                        &chunk[..chunk.len() - 1]
-                    } else {
-                        chunk
-                    };
-                    self.pending
-                        .extend(line.iter().take(LINE_BYTES - self.pending.len()));
-                    if end {
-                        if self.lines.len() == LOG_LINES {
-                            self.lines.pop_front();
-                        }
-                        self.lines.push_back(Self::line(&self.pending));
-                        self.pending.clear();
+                    let complete = chunk.strip_suffix(b"\n");
+                    let line = complete.unwrap_or(chunk);
+                    let count = line.len().min(LINE_BYTES - self.pending.len());
+                    self.pending.extend_from_slice(&line[..count]);
+                    if complete.is_some() {
+                        self.push_line();
                     }
+                    changed |= count != 0 || complete.is_some();
                 }
-                true
+                changed
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
             Err(error) => {
@@ -477,51 +467,80 @@ impl Output {
         }
     }
 
-    fn text(&self) -> String {
-        let pending = Self::line(&self.pending);
-        let bytes: usize = self.lines.iter().map(|line| line.len() + 1).sum();
-        let mut text = String::with_capacity(
-            bytes + pending.len() + self.error.as_ref().map_or(0, |error| error.len() + 1),
-        );
-        for line in &self.lines {
-            text.push_str(line);
-            text.push('\n');
+    fn push_line(&mut self) {
+        let line = Self::line(&self.pending);
+        self.pending.clear();
+        self.bytes += line.len() + 1;
+        self.lines.push_back(line);
+        if self.back != 0 {
+            self.back = (self.back + 1).min(self.lines.len());
         }
-        text.push_str(&pending);
-        if let Some(error) = &self.error {
-            text.push('\n');
-            text.push_str(error);
+        while self.lines.len() > LOG_LINES || self.bytes > LOG_BYTES {
+            let Some(line) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= line.len() + 1;
         }
-        text
+    }
+
+    fn row_count(&self) -> usize {
+        self.lines.len() + usize::from(!self.pending.is_empty()) + usize::from(self.error.is_some())
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+        let height = usize::from(area.height);
+        let total = self.row_count();
+        let start = total.saturating_sub(height + self.back);
+        for (row, index) in (start..total).take(height).enumerate() {
+            let text = if let Some(line) = self.lines.get(index) {
+                Cow::Borrowed(line.as_str())
+            } else if index == self.lines.len() && !self.pending.is_empty() {
+                Self::line(&self.pending).into()
+            } else {
+                self.error.as_deref().unwrap_or_default().into()
+            };
+            frame.render_widget(
+                Paragraph::new(text).scroll((0, self.left)),
+                Rect {
+                    y: area.y + row as u16,
+                    height: 1,
+                    ..area
+                },
+            );
+        }
     }
 
     fn line(bytes: &[u8]) -> String {
-        let text = String::from_utf8_lossy(bytes);
-        if !text.chars().any(char::is_control) {
-            return text.into_owned();
+        struct Plain(String);
+
+        impl vte::Perform for Plain {
+            fn print(&mut self, ch: char) {
+                if !ch.is_control() {
+                    self.0.push(ch);
+                }
+            }
         }
-        cursive::utils::markup::ansi::parse(&*text)
-            .spans()
-            .flat_map(|span| span.content.chars())
-            .filter(|ch| !ch.is_control())
-            .collect()
+
+        let mut plain = Plain(String::new());
+        vte::Parser::new().advance(&mut plain, bytes);
+        plain.0
     }
 }
 
 impl Wizard {
-    pub(super) fn start_install(&mut self, root: &mut Cursive) -> Result<()> {
+    pub(super) fn start_install(&mut self) -> Result<()> {
         let disk = self.disk().context("no install target selected")?.clone();
         let swap = self.options.selected_swap();
         let identity = &mut Arc::make_mut(&mut self.config).identity;
-        identity.hostname.clone_from(&self.identity.hostname);
-        identity.locale.clone_from(&self.identity.locale);
+        identity.hostname = self.identity.hostname.value().trim().to_owned();
+        identity.locale = self.identity.locale().to_owned();
         let options = Options {
             disk,
             swap,
             secure_boot: self.options.enroll,
-            username: self.identity.username.clone(),
+            username: self.identity.username.value().trim().to_owned(),
             shell: self.identity.shell,
-            password: std::mem::take(&mut self.identity.password),
+            password: self.identity.password.take(),
         };
         self.identity.clear_passwords();
         let mut install = Installation::new(&self.config, &options);
@@ -538,50 +557,43 @@ impl Wizard {
             }
         };
         self.installation = Some(install);
-        self.goto(root, Page::Install);
+        self.goto(Page::Install);
         if failed {
-            self.show_modal(root, Modal::Failure);
+            self.show_modal(Modal::Failure);
         }
         Ok(())
     }
 
-    pub(super) fn poll_install(
-        &mut self,
-        root: &mut cursive::CursiveRunner<Cursive>,
-        signals: &Signals,
-    ) {
+    pub(super) fn poll_install(&mut self, interrupted: bool) -> bool {
         let Some(install) = self.installation.as_mut() else {
-            return;
+            return false;
         };
-        if !install.running() {
-            install.refresh_output(root);
-            return;
-        }
-        if signals.raised.load(std::sync::atomic::Ordering::Relaxed) {
+        if interrupted {
             install.cancel();
         }
-        let outcome = install.poll(root);
-        if self.modal.is_none()
-            && let Some(reply) = install.commit()
-        {
-            install.paint_status(root);
-            root.refresh();
-            let _ = reply.send(());
-        }
-        if let Some(outcome) = outcome {
-            self.close_modal(root);
-            match outcome {
-                Outcome::Succeeded => {
-                    self.installed_drive = self
-                        .disk()
-                        .map(|disk| terminal_text(&disk.path.to_string_lossy()));
-                    self.token = Arc::default();
-                    self.reboot_at = Some(Instant::now() + REBOOT_DELAY);
-                    self.goto(root, Page::Reboot);
-                }
-                Outcome::Cancelled => self.goto(root, Page::Welcome),
-                Outcome::Failed => self.show_modal(root, Modal::Failure),
+        let outcome = if install.running() {
+            install.poll()
+        } else {
+            None
+        };
+        let output_changed = install.output.as_mut().is_some_and(Output::poll);
+        let changed = std::mem::take(&mut install.changed) || output_changed;
+        let Some(outcome) = outcome else {
+            return changed;
+        };
+        self.modal = None;
+        match outcome {
+            Outcome::Succeeded => {
+                self.installed_drive = self
+                    .disk()
+                    .map(|disk| terminal_text(&disk.path.to_string_lossy()));
+                self.token = Arc::default();
+                self.reboot_at = Some(Instant::now() + REBOOT_DELAY);
+                self.goto(Page::Reboot);
             }
+            Outcome::Cancelled => self.goto(Page::Welcome),
+            Outcome::Failed => self.show_modal(Modal::Failure),
         }
+        true
     }
 }

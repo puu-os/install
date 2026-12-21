@@ -1,205 +1,93 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) Opinsys Oy 2026
 
-use cursive::align::HAlign;
-use cursive::direction::Direction;
-use cursive::event::{Event, EventResult, Key};
-use cursive::theme::{BaseColor, Color, ColorStyle, Effect, Style};
-use cursive::utils::markup::StyledString;
-use cursive::view::{CannotFocus, Resizable, View, ViewWrapper};
-use cursive::views::{LinearLayout, Panel, SelectView, TextView};
-use cursive::{Cursive, Printer, Vec2, wrap_impl};
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
-pub(super) const ACCENT: Color = Color::Light(BaseColor::Cyan);
-pub(super) const MUTED: Color = Color::Light(BaseColor::Black);
-pub(super) const WARNING: Color = Color::Light(BaseColor::Yellow);
-pub(super) const ERROR: Color = Color::Light(BaseColor::Red);
-pub(super) const MIN_SIZE: Vec2 = Vec2::new(64, 20);
+pub(super) const ACCENT: Color = Color::LightCyan;
+pub(super) const MUTED: Color = Color::DarkGray;
+pub(super) const WARNING: Color = Color::LightYellow;
+pub(super) const ERROR: Color = Color::LightRed;
+pub(super) const HIGHLIGHT: Style = Style::new().fg(Color::Black).bg(ACCENT);
 
-pub(super) struct Chrome {
-    view: Panel<LinearLayout>,
-    size: Vec2,
+pub(super) fn usable(area: Rect) -> bool {
+    area.width >= 64 && area.height >= 20
 }
 
-impl Chrome {
-    pub(super) fn new(
-        title: &str,
-        subtitle: &str,
-        footer: &str,
-        step: Option<usize>,
-        body: impl View,
-    ) -> Self {
-        let mut layout = LinearLayout::vertical().child(
-            LinearLayout::horizontal()
-                .child(
-                    TextView::new(StyledString::styled(
-                        title,
-                        Style::from(ACCENT).combine(Effect::Bold),
-                    ))
-                    .full_width(),
-                )
-                .child(TextView::new(StyledString::styled(subtitle, MUTED)).h_align(HAlign::Right)),
-        );
-        if let Some(active) = step {
-            let mut rail = StyledString::new();
-            for (index, label) in ["Target", "Identity", "Time zone", "Options", "Review"]
-                .into_iter()
-                .enumerate()
-            {
-                if index != 0 {
-                    rail.append_plain("  ›  ");
-                }
-                rail.append_styled(
-                    label,
-                    match index.cmp(&active) {
-                        std::cmp::Ordering::Less => Style::from(Color::Light(BaseColor::Green)),
-                        std::cmp::Ordering::Equal => Style::from(ACCENT).combine(Effect::Bold),
-                        std::cmp::Ordering::Greater => Style::from(MUTED),
-                    },
-                );
-            }
-            layout.add_child(TextView::new(rail));
-        }
-        layout.add_child(TextView::new(""));
-        layout.add_child(body.full_screen());
-        layout.add_child(TextView::new(StyledString::styled(footer, MUTED)));
-        Self {
-            view: Panel::new(layout),
-            size: Vec2::zero(),
-        }
+pub(super) fn selection(
+    index: usize,
+    len: usize,
+    enabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if index < len && enabled(index) {
+        Some(index)
+    } else {
+        (0..len).find(|&index| enabled(index))
     }
 }
 
-impl ViewWrapper for Chrome {
-    wrap_impl!(self.view: Panel<LinearLayout>);
-
-    fn wrap_layout(&mut self, size: Vec2) {
-        self.size = size;
-        self.view.layout(size);
-    }
-
-    fn wrap_draw(&self, printer: &Printer) {
-        if self.size.x < MIN_SIZE.x || self.size.y < MIN_SIZE.y {
-            let row = self.size.y / 2;
-            printer.print(
-                (0, row.saturating_sub(1)),
-                "Terminal too small: 64x20 is the minimum.",
-            );
-            printer.print((0, row), "Please enlarge the terminal window.");
-        } else {
-            self.view.draw(printer);
-        }
-    }
-
-    fn wrap_on_event(&mut self, event: Event) -> EventResult {
-        if self.size.x < MIN_SIZE.x || self.size.y < MIN_SIZE.y {
-            EventResult::Ignored
-        } else {
-            self.view.on_event(event)
-        }
-    }
+pub(super) fn navigate(
+    key: KeyCode,
+    index: usize,
+    len: usize,
+    enabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let current = selection(index, len, &enabled)?;
+    let next = match key {
+        KeyCode::Home => (0..len).find(|&index| enabled(index)),
+        KeyCode::End => (0..len).rfind(|&index| enabled(index)),
+        KeyCode::Up => (0..current).rfind(|&index| enabled(index)),
+        KeyCode::Down => (current + 1..len).find(|&index| enabled(index)),
+        _ => return None,
+    };
+    Some(next.unwrap_or(current))
 }
 
-pub(super) struct Menu<T: Send + Sync + 'static> {
-    view: SelectView<Option<T>>,
-}
-
-impl<T: Send + Sync + 'static> Menu<T> {
-    pub(super) fn new(on_submit: impl Fn(&mut Cursive, &T) + Send + Sync + 'static) -> Self {
-        Self {
-            view: SelectView::<Option<T>>::new().on_submit(move |root, selected| {
-                if let Some(value) = selected {
-                    on_submit(root, value);
-                }
-            }),
-        }
-    }
-
-    pub(super) fn add(&mut self, text: impl Into<StyledString>, value: Option<T>) {
-        let mut text = text.into();
-        if value.is_none() {
-            text = StyledString::styled(text.source(), MUTED);
-        }
-        self.view.add_item(text, value);
-        if self.view.selection().is_some_and(|item| item.is_none()) {
-            self.move_selection(Key::Home);
-        }
-    }
-
-    pub(super) fn select(&mut self, index: usize) {
-        if self.enabled(index) {
-            self.view.set_selection(index);
-        }
-    }
-
-    pub(super) fn selected(&self) -> Option<usize> {
-        self.view.selected_id().filter(|index| self.enabled(*index))
-    }
-
-    pub(super) fn value(&self) -> Option<&T> {
-        let (_, item) = self.view.get_item(self.view.selected_id()?)?;
-        item.as_ref()
-    }
-
-    fn enabled(&self, index: usize) -> bool {
-        self.view
-            .get_item(index)
-            .is_some_and(|(_, item)| item.is_some())
-    }
-
-    fn move_selection(&mut self, key: Key) {
-        let current = self.view.selected_id().unwrap_or_default();
-        let next = match key {
-            Key::Home => (0..self.view.len()).find(|&index| self.enabled(index)),
-            Key::End => (0..self.view.len())
-                .rev()
-                .find(|&index| self.enabled(index)),
-            Key::Up => (0..current).rev().find(|&index| self.enabled(index)),
-            Key::Down => {
-                (current.saturating_add(1)..self.view.len()).find(|&index| self.enabled(index))
-            }
-            _ => None,
+pub(super) fn rows<'a>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    len: usize,
+    selected: Option<usize>,
+    mut row: impl FnMut(usize) -> Line<'a>,
+) {
+    let height = usize::from(area.height);
+    let start = selected
+        .unwrap_or_default()
+        .saturating_sub(height / 2)
+        .min(len.saturating_sub(height));
+    for (y, index) in (start..len).take(height).enumerate() {
+        let rect = Rect {
+            y: area.y + y as u16,
+            height: 1,
+            ..area
         };
-        if let Some(index) = next {
-            self.view.set_selection(index);
+        let mut line = row(index);
+        if Some(index) == selected {
+            frame.buffer_mut().set_style(rect, HIGHLIGHT);
+            line = line.style(HIGHLIGHT);
         }
+        frame.render_widget(line, rect);
     }
 }
 
-impl<T: Send + Sync + 'static> ViewWrapper for Menu<T> {
-    wrap_impl!(self.view: SelectView<Option<T>>);
-
-    fn wrap_on_event(&mut self, event: Event) -> EventResult {
-        if let Event::Key(key @ (Key::Up | Key::Down | Key::Home | Key::End)) = event {
-            self.move_selection(key);
-            EventResult::Consumed(None)
-        } else {
-            self.view.on_event(event)
-        }
-    }
-}
-
-// Cursive's EditView stores its contents in shared Strings, even in secret mode.
-pub(super) struct SecretEdit {
+#[derive(Default)]
+pub(super) struct Editor {
     value: Zeroizing<String>,
     cursor: usize,
-    reveal: bool,
 }
 
-impl SecretEdit {
-    pub(super) fn new(value: Zeroizing<String>, reveal: bool) -> Self {
+impl Editor {
+    pub(super) fn new(value: String) -> Self {
         Self {
             cursor: value.len(),
-            value,
-            reveal,
+            value: Zeroizing::new(value),
         }
-    }
-
-    pub(super) fn reveal(&mut self, show: bool) {
-        self.reveal = show;
     }
 
     pub(super) fn take(&mut self) -> Zeroizing<String> {
@@ -212,28 +100,24 @@ impl SecretEdit {
     }
 
     fn previous(&self) -> usize {
-        self.value
-            .get(..self.cursor)
-            .and_then(|text| {
-                text.grapheme_indices(true)
-                    .next_back()
-                    .map(|(index, _)| index)
-            })
-            .unwrap_or_default()
+        self.value[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index)
     }
 
     fn next(&self) -> usize {
-        self.value
-            .get(self.cursor..)
-            .and_then(|text| text.graphemes(true).next())
+        self.value[self.cursor..]
+            .graphemes(true)
+            .next()
             .map_or(self.cursor, |next| self.cursor + next.len())
     }
 
     fn replace(&mut self, start: usize, end: usize, replacement: &str) {
         let len = self.value.len() - (end - start) + replacement.len();
-        if start != end || len > self.value.capacity() {
-            // Zero the old allocation instead of freeing it or leaving deleted bytes behind.
-            let capacity = self.value.capacity();
+        let capacity = self.value.capacity();
+        if start != end || len > capacity {
+            // Avoid leaving deleted bytes behind or reallocating a secret in place.
             let capacity = if len > capacity {
                 capacity.saturating_mul(2).max(32).max(len)
             } else {
@@ -248,90 +132,66 @@ impl SecretEdit {
             self.value.insert_str(start, replacement);
         }
         let cursor = start + replacement.len();
-        if cursor == self.value.len() {
-            self.cursor = cursor;
-            return;
-        }
-        self.cursor = self
-            .value
-            .grapheme_indices(true)
-            .find(|(index, _)| *index >= cursor)
-            .map_or(self.value.len(), |(index, _)| index);
-    }
-}
-
-impl View for SecretEdit {
-    fn draw(&self, printer: &Printer) {
-        let columns = printer.size.x;
-        if columns == 0 {
-            return;
-        }
-        let before = self.value.get(..self.cursor).unwrap_or_default();
-        let width = if self.reveal {
-            before.width()
+        self.cursor = if cursor == self.value.len() {
+            cursor
         } else {
-            before.graphemes(true).count()
+            self.value
+                .grapheme_indices(true)
+                .find(|(index, _)| *index >= cursor)
+                .map_or(self.value.len(), |(index, _)| index)
         };
+    }
+
+    pub(super) fn key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char(ch)
+                if !ch.is_control() && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+            {
+                let mut encoded = Zeroizing::new([0; 4]);
+                self.replace(self.cursor, self.cursor, ch.encode_utf8(&mut encoded[..]));
+            }
+            KeyCode::Left => self.cursor = self.previous(),
+            KeyCode::Right => self.cursor = self.next(),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.value.len(),
+            KeyCode::Backspace => self.replace(self.previous(), self.cursor, ""),
+            KeyCode::Delete => self.replace(self.cursor, self.next(), ""),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect, focused: bool, masked: bool) {
+        if area.is_empty() {
+            return;
+        }
+        let before = &self.value[..self.cursor];
+        let width = if masked {
+            before.graphemes(true).count()
+        } else {
+            before.width()
+        };
+        let columns = usize::from(area.width);
         let offset = width.saturating_sub(columns - 1);
         let mut column = 0;
         for grapheme in self.value.graphemes(true) {
-            let glyph = if self.reveal { grapheme } else { "•" };
+            let glyph = if masked { "•" } else { grapheme };
             let next = column + glyph.width();
             if column >= offset && next <= offset + columns {
-                printer.print((column - offset, 0), glyph);
+                frame.buffer_mut().set_string(
+                    area.x + (column - offset) as u16,
+                    area.y,
+                    glyph,
+                    Style::default(),
+                );
             }
             column = next;
             if column >= offset + columns {
                 break;
             }
         }
-        if printer.focused {
-            printer.with_color(ColorStyle::highlight(), |printer| {
-                let glyph = self
-                    .value
-                    .get(self.cursor..)
-                    .and_then(|text| text.graphemes(true).next());
-                let glyph = match glyph {
-                    Some(glyph) if self.reveal && width - offset + glyph.width() <= columns => {
-                        glyph
-                    }
-                    Some(_) if !self.reveal => "•",
-                    _ => " ",
-                };
-                printer.print((width - offset, 0), glyph);
-            });
+        if focused {
+            frame.set_cursor_position(Position::new(area.x + (width - offset) as u16, area.y));
         }
-    }
-
-    fn required_size(&mut self, constraint: Vec2) -> Vec2 {
-        Vec2::new(constraint.x, 1)
-    }
-
-    fn take_focus(&mut self, _: Direction) -> Result<EventResult, CannotFocus> {
-        Ok(EventResult::Consumed(None))
-    }
-
-    fn on_event(&mut self, event: Event) -> EventResult {
-        match event {
-            Event::Char(ch) if !ch.is_control() => {
-                self.replace(
-                    self.cursor,
-                    self.cursor,
-                    ch.encode_utf8(&mut Zeroizing::new([0; 4])[..]),
-                );
-            }
-            Event::Key(Key::Left) => self.cursor = self.previous(),
-            Event::Key(Key::Right) => self.cursor = self.next(),
-            Event::Key(Key::Home) => self.cursor = 0,
-            Event::Key(Key::End) => self.cursor = self.value.len(),
-            Event::Key(Key::Backspace) => {
-                self.replace(self.previous(), self.cursor, "");
-            }
-            Event::Key(Key::Del) => {
-                self.replace(self.cursor, self.next(), "");
-            }
-            _ => return EventResult::Ignored,
-        }
-        EventResult::Consumed(None)
     }
 }
