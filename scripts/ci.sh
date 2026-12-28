@@ -25,7 +25,9 @@ source scripts/project-version.sh
 binary="$CARGO_TARGET_DIR/debug/puu-install"
 [[ "$("$binary" --version)" == "puu-install $(read_project_version Cargo.toml)" ]]
 "$binary" --help >/dev/null
-if "$binary" --k3s-role invalid; then
-  printf 'invalid k3s role was accepted\n' >&2
+status=0
+output=$("$binary" --config-path /dev/null/puu-install.yaml --k3s-role invalid 2>&1) || status=$?
+if [[ $status != 2 || $output != *"invalid value 'invalid' for '--k3s-role"* ]]; then
+  printf 'expected an invalid k3s role error (exit 2), got exit %s:\n%s\n' "$status" "$output" >&2
   exit 1
 fi
