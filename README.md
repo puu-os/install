@@ -13,20 +13,21 @@ contents and check the drive path and capacity on the review screen.
 
 ## Run the installer
 
+Boot a Linux host in UEFI mode and use a terminal at least 64 columns wide and
+20 rows tall. Install `bootc`, `bootctl`, and `mkfs.fat`, plus `mke2fs` for ext4
+or `mkfs.xfs` for XFS. Hibernation requires `mkswap`.
+
 Use the static Linux executable for x86-64 or ARM64. With Node.js 18 or later,
 `npm install -g @puu/install` installs the launcher and matching executable.
 
-Run `sudo puu-install`. The default configuration is
+Run `sudo puu-install`. The default configuration file is
 `/usr/share/puu-install/config.yaml`. Set `PUU_INSTALL_CONFIG` to use another
-file, or pass `--config-path FILE` to override both.
-
-The host needs `bootc`, `bootctl`, and `mkfs.fat`, plus `mke2fs` for ext4 or
-`mkfs.xfs` for XFS. Hibernation needs `mkswap`. Boot in UEFI mode and use a
-terminal at least 64 columns wide and 20 rows tall.
+file, or pass `--config-path FILE` to override both. See the
+[configuration reference](#configuration-reference) for defaults.
 
 ### Live or offline source
 
-Supply a trusted OCI archive and its YAML configuration. For example:
+Use a trusted OCI archive. Save this example configuration as `install.yaml`:
 
 ```yaml
 partitions:
@@ -36,38 +37,38 @@ image:
   expectedDigest: "sha256:REPLACE_WITH_MANIFEST_DIGEST"
 ```
 
-Use the digest of the image manifest, **not** of the archive file. Then run:
+Set `expectedDigest` to the image manifest's digest. Then run:
 
 ```sh
 sudo ./puu-install --config-path install.yaml --source-image /path/to/image.tar
 ```
 
+For a containers-image `dir:` source, pass its directory path to
+`--source-image`. An `image.manifest` JSON file beside either source can
+override the update reference (`target_imgref`), set a display version
+(`version`), or select an image from a multi-image OCI archive (`imgref`). If
+verification fails, the installer stops without trying another source.
+
 Without `--source-image`, the installer looks for `image.tar` in
-`image.sourceMount` (default `/run/puu-install/payload`). If the archive is
-missing, it looks for media labeled `image.sourceLabel` (default `PAYLOAD`)
-and mounts it read-only. You can also pass a local containers-image `dir:`
-directory. An `image.manifest` JSON file beside either source can override the
-update reference (`target_imgref`), set a display version (`version`), or
-select an image from a multi-image OCI archive (`imgref`). A local source that
-fails to verify is an error, not a reason to try another source.
+`image.sourceMount`. If the archive is missing and the installer is running
+outside a container, it looks for media labeled `image.sourceLabel` and mounts
+it read-only.
 
 ### Chained install from a booted host
 
-With no explicit or live source, the installer reads the booted deployment
-from `bootc status`, not the staged update. It downloads the exact booted
-manifest digest using `skopeo`, applies the host's containers image policy,
-and verifies the copy before writing the destination GPT. This requires
-registry access, `skopeo`, and enough space for a temporary image copy in
-`/var/cache`. The installation uses that copy, not a second registry pull.
-If the digest is unavailable or untrusted, supply a trusted OCI archive and
-its manifest digest as described above.
+If there is no local source on an installed host, the installer gets the
+running deployment's manifest digest from `bootc status`. This requires
+registry access, `skopeo`, and space for a temporary image copy in `/var/cache`.
+The installer applies the host's containers image policy and verifies the copy
+before writing the destination GPT, then installs from that copy. If the image
+cannot be fetched or verified, use a
+[trusted OCI archive](#live-or-offline-source).
 
-The booted image's tracking reference is retained for updates. If that
-reference is already digest-pinned, set `image.targetImgRef` to a registry
-tracking reference; this does not change the digest being installed. The
-running and source drives cannot be selected. The installer does not copy
-users, settings, or data from the installed host. Container-based installation
-without an external source continues to use the container's own image.
+The installer keeps the booted image's tracking reference for updates. If that
+reference is digest-pinned, set `image.targetImgRef` to a registry tracking
+reference for updates. The running and source drives cannot be selected. The
+installer does not copy users, settings, or data from the installed host. A
+container without a local source uses its own image.
 
 ### Review and confirm
 
@@ -76,8 +77,8 @@ choose the time zone. In System Options, select ext4 or XFS, toggle any other
 options, then continue to review. Press Esc to go back. Selecting **Start
 installation** on the review screen starts preflight. Esc can still prevent
 writes until the installer begins partitioning. Secure Boot key enrollment
-requires firmware Setup Mode. Hibernation reserves disk swap instead of using
-zram and may be unavailable on smaller drives.
+requires firmware Setup Mode. Hibernation reserves disk swap and disables zram.
+Smaller drives may not have enough room for swap.
 
 Page Up and Page Down scroll the recent output. Left and Right scroll long
 lines. The full log is at `/run/puu-install/install.log` on the host. Copy it
@@ -125,17 +126,17 @@ serialConsole: {}
   takes the remaining space and includes `/var/home`, where the image's
   `/home` points. Set `partitions.rootFs` to `ext4` or `xfs` to preselect it.
   If omitted or set to `null`, neither filesystem is preselected.
-- Remove a legacy `partitions.home` size or set it to `null` to opt in to the
-  unified layout. Non-null values are rejected before disk writes. The old
-  `labels.home` key is accepted for compatibility but no longer used.
+- Separate home partitions are unsupported. Remove `partitions.home` or set it
+  to `null`; other values are rejected before disk writes. The legacy
+  `labels.home` key does not affect the partition layout.
 - `image.expectedDigest` is required for a local source. Use `sha256:` followed
   by 64 hexadecimal digits.
 - Each entry in `seeds` needs `name`, `target` (below `/var`), and either
   `liveStore` or `syncHelper`. The installer copies an existing `liveStore`
-  only in a live or container session. On an installed host, it may run
-  `syncHelper` inside the new deployment but does not copy the host's store.
-  Set `manifestPath` to run the helper only if the deployment already contains
-  a manifest with at least one non-comment entry.
+  only in a live or container session. On an installed host, the installer can
+  run `syncHelper` inside the new deployment. If set, `manifestPath` must point
+  to a manifest in the deployment with at least one non-comment entry for the
+  helper to run.
 - `k3s` accepts `role` (`server` or `agent`), `nodeName`, and `serverUrl`.
   `--k3s-role` overrides the YAML role. An agent needs `serverUrl` and
   `--k3s-token-file`. The token is read from the first line (up to 16 KiB);
@@ -150,24 +151,24 @@ The installer writes a mode-`0600` `systemd-homed` identity record to
 `homed.identityPath`, including the `homeDirectory` (`/var/home/<user>`),
 `imagePath` (`/var/home/<user>.homedir`), and an explicit `storage` value:
 
-| Root | `storage` | Home protection |
-| --- | --- | --- |
-| ext4 with the `encrypt` feature | `fscrypt` | Per-user fscrypt v2 |
-| XFS | `directory` | Unencrypted |
+| Root                            | `storage`   | Home protection     |
+| ------------------------------- | ----------- | ------------------- |
+| ext4 with the `encrypt` feature | `fscrypt`   | Per-user fscrypt v2 |
+| XFS                             | `directory` | Unencrypted         |
 
 The image's first-boot service must pass this record to `homectl create
---identity=-` without overriding `storage`. For ext4, the image must ship a
-kernel and `systemd-homed` that create fscrypt v2 homes. The consumer must
-verify the v2 policy before marking provisioning successful and surface any
-failure rather than retrying with `directory` or treating a v1 policy as
-success. Remove the staged credentials once consumed. `fscrypt` protects home
-contents, not the full root filesystem or optional disk swap.
+--identity=-` without overriding `storage`. For ext4, ship a kernel and
+`systemd-homed` that create fscrypt v2 homes. If the policy is missing or is
+not v2, report a provisioning failure and do not retry with `directory`.
+Remove the staged credentials once consumed. `fscrypt` protects home contents,
+not the full root filesystem or optional disk swap.
+
 ## Build and test
 
 Build with Rust 1.95 or newer, Make, a C toolchain, and Perl for vendored
 OpenSSL. With ShellCheck installed, run `make ci` to check formatting, run
 Clippy and tests, build the binary, and smoke-test the CLI without accessing
-drives.
+drives. Run `make help` for the target list.
 
 `make package` builds from a clean Git revision. Install Zig, `cargo-zigbuild`,
 both `*-unknown-linux-musl` Rust targets (`x86_64` and `aarch64`), Node.js,
