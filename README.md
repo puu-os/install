@@ -211,6 +211,9 @@ On macOS, use `gmake` instead of `make`. Run `gmake ci` to check Linux arm64
 and x64 in containers. CI and packaging use Apple container by default. Set
 `CONTAINER=docker` to use Docker instead.
 
+On macOS, `cargo publish --dry-run` verifies the crate but does not test the
+Linux installer. The native binary exits with `puu-install requires Linux`.
+
 ### Standalone AppImages
 
 Run `make package` from a clean checkout with Git, Node.js and Docker or

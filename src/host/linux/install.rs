@@ -21,13 +21,13 @@ use serde::Serialize;
 use walkdir::WalkDir;
 use zeroize::Zeroizing;
 
-use crate::config::{Cluster, Config, HomeStorage, RootFs, Seed};
-use crate::crypto;
-use crate::disk::{Disk, Layout};
-use crate::firmware;
-use crate::image::{ImageSource, VerifiedImage};
-use crate::password;
-use crate::system::{self, Log, Mounts};
+use crate::host::linux::config::{Cluster, Config, HomeStorage, RootFs, Seed};
+use crate::host::linux::crypto;
+use crate::host::linux::disk::{Disk, Layout};
+use crate::host::linux::firmware;
+use crate::host::linux::image::{ImageSource, VerifiedImage};
+use crate::host::linux::password;
+use crate::host::linux::system::{self, Log, Mounts};
 
 const TARGET: &str = "/run/puu-install/target";
 const DEPLOYMENT: &str = "/run/puu-install/deployment";
@@ -285,7 +285,7 @@ pub(crate) fn run(
     if options.secure_boot {
         Step::Sign.start(&mut log, &mut observer)?;
         let key_store = system::checked_dir(deployment, Path::new("var/lib/sbctl"))?;
-        let signed = crate::secure_boot::SignedEsp::sign(&key_store, &esp)?;
+        let signed = crate::host::linux::secure_boot::SignedEsp::sign(&key_store, &esp)?;
         Step::Enroll.start(&mut log, &mut observer)?;
         signed.enroll()?;
     }

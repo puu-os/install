@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use nix::{ioctl_read, ioctl_write_ptr, libc};
 use uuid::{Uuid, uuid};
 
-use crate::disk::Esp;
+use crate::host::linux::disk::Esp;
 
 const ROOT: &str = "/sys/firmware/efi/efivars";
 pub(crate) const GLOBAL: Uuid = uuid!("8be4df61-93ca-11d2-aa0d-00e098032b8c");

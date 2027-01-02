@@ -16,8 +16,8 @@ use nix::sys::stat::makedev;
 use openssl::sha::sha256;
 use serde::Deserialize;
 
-use crate::config::{Edition, Image, image_ref, parse_digest};
-use crate::system::{self, Log, Mounts, TempDir};
+use crate::host::linux::config::{Edition, Image, image_ref, parse_digest};
+use crate::host::linux::system::{self, Log, Mounts, TempDir};
 
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
 const OFFLINE_SOURCE: &str = "For offline installation, pass a trusted OCI archive with --source-image and configure image.expectedDigest";

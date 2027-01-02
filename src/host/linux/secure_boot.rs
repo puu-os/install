@@ -38,7 +38,7 @@ use walkdir::WalkDir;
 use x509_cert::{Certificate, attr::Attribute};
 use zeroize::Zeroizing;
 
-use crate::{crypto, firmware, system};
+use crate::host::linux::{crypto, firmware, system};
 
 const IMAGE_SECURITY_DB: Uuid = uuid!("d719b2cb-3d3a-4596-a3bc-dad00e67656f");
 const X509_GUID: Uuid = uuid!("a5c059a1-94e4-4aa7-87b5-ab155c2bf072");

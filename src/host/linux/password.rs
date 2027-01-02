@@ -4,7 +4,7 @@
 use openssl::{error::ErrorStack, md::Md, md_ctx::MdCtx};
 use zeroize::Zeroizing;
 
-use crate::crypto;
+use crate::host::linux::crypto;
 
 const ALPHABET: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DIGEST_LEN: usize = 64;

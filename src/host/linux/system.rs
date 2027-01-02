@@ -16,7 +16,7 @@ use nix::sched::{CloneFlags, unshare};
 use scopeguard::{ScopeGuard, guard};
 use zeroize::Zeroizing;
 
-use crate::crypto;
+use crate::host::linux::crypto;
 
 pub(crate) const RUN: &str = "/run/puu-install";
 

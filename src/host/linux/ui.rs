@@ -30,12 +30,12 @@ use ratatui::layout::Rect;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::{SigId, low_level::unregister};
 
-use crate::config::{Cluster, Config, Edition, RootFs};
-use crate::disk::{self, Disk};
-use crate::image::ImageSource;
-use crate::{firmware, system::Mounts};
-use installation::Installation;
-use pages::{IdentityDraft, Zones};
+use crate::host::linux::config::{Cluster, Config, Edition, RootFs};
+use crate::host::linux::disk::{self, Disk};
+use crate::host::linux::image::ImageSource;
+use crate::host::linux::ui::installation::Installation;
+use crate::host::linux::ui::pages::{IdentityDraft, Zones};
+use crate::host::linux::{firmware, system::Mounts};
 
 const REBOOT_DELAY: Duration = Duration::from_secs(30);
 

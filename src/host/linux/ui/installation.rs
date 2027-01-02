@@ -18,14 +18,13 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Gauge, Paragraph, Wrap};
 
-use crate::config::{Cluster, Config};
-use crate::image::ImageSource;
-use crate::install::{self, Observer, Options, Step};
-use crate::system::{Log, RUN};
-
-use super::pages::terminal_text;
-use super::widgets::{ACCENT, ERROR, MUTED, WARNING};
-use super::{Modal, Page, REBOOT_DELAY, Wizard};
+use crate::host::linux::config::{Cluster, Config};
+use crate::host::linux::image::ImageSource;
+use crate::host::linux::install::{self, Observer, Options, Step};
+use crate::host::linux::system::{Log, RUN};
+use crate::host::linux::ui::pages::terminal_text;
+use crate::host::linux::ui::widgets::{ACCENT, ERROR, MUTED, WARNING};
+use crate::host::linux::ui::{Modal, Page, REBOOT_DELAY, Wizard};
 
 const STATUS_ROWS: u16 = 3;
 const LOG_OVERHEAD: u16 = 8 + STATUS_ROWS;

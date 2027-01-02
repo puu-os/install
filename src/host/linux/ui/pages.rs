@@ -14,13 +14,12 @@ use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use crate::config::{
+use crate::host::linux::config::{
     Config, GIB, MIB, RootFs, validate_hostname, validate_timezone, validate_username,
 };
-
-use super::installation::LogMotion;
-use super::widgets::{self, ACCENT, ERROR, Editor, HIGHLIGHT, MUTED, WARNING};
-use super::{Action, BootOption, Modal, Page, Wizard};
+use crate::host::linux::ui::installation::LogMotion;
+use crate::host::linux::ui::widgets::{self, ACCENT, ERROR, Editor, HIGHLIGHT, MUTED, WARNING};
+use crate::host::linux::ui::{Action, BootOption, Modal, Page, Wizard};
 
 const LOCALES: [(&str, &str); 10] = [
     ("English (US)", "en_US.UTF-8"),

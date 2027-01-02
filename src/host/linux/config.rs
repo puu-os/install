@@ -336,7 +336,9 @@ impl Config {
         if let Some(role) = role {
             self.k3s.get_or_insert_default().role = role;
         }
-        let token = token_file.map(crate::system::read_secret).transpose()?;
+        let token = token_file
+            .map(crate::host::linux::system::read_secret)
+            .transpose()?;
         let Some(K3s {
             role,
             server_url,

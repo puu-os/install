@@ -9,7 +9,7 @@ rust-version = "1.95"
 license = "GPL-2.0-or-later"
 description = "Standalone installer for bootc-based operating systems"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1.0"
 authenticode = { version = "0.6", features = ["object", "std"] }
 blockdev = "0.6.2"

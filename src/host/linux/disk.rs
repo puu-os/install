@@ -17,8 +17,8 @@ use gpt::partition_types;
 use nix::{ioctl_none_bad, ioctl_read_bad, libc};
 use uuid::Uuid;
 
-use crate::config::{Config, GIB, MIB};
-use crate::crypto;
+use crate::host::linux::config::{Config, GIB, MIB};
+use crate::host::linux::crypto;
 
 // Linux block ioctl numbers; BLKGETSIZE64 encodes the native size_t size.
 ioctl_read_bad!(
