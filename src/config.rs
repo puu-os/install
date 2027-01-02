@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) Opinsys Oy 2026
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::num::NonZeroU64;
@@ -25,12 +25,69 @@ pub(crate) struct Config {
     pub(crate) partitions: Partitions,
     pub(crate) labels: Labels,
     pub(crate) image: Image,
+    pub(crate) editions: Option<Vec<Edition>>,
     pub(crate) identity: Identity,
     pub(crate) seeds: Vec<Seed>,
     k3s: Option<K3s>,
     pub(crate) homed: Homed,
     pub(crate) kernel_args: Vec<String>,
     pub(crate) serial_console: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Edition {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) description: String,
+    pub(crate) directory: String,
+    pub(crate) target_img_ref: String,
+    #[serde(deserialize_with = "Edition::digest")]
+    expected_digest: [u8; 32],
+    session_launcher: Option<String>,
+    #[serde(default)]
+    seeds: Vec<Seed>,
+}
+
+impl Edition {
+    fn digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        expected_digest(deserializer)?.ok_or_else(|| D::Error::custom("expectedDigest is required"))
+    }
+
+    fn validate(&mut self) -> Result<()> {
+        self.name = self.name.trim().to_owned();
+        ensure!(!self.name.is_empty(), "edition name is empty");
+        single_line("name", &self.name)?;
+        single_line("description", &self.description)?;
+        token("directory", &self.directory)?;
+        ensure!(
+            !matches!(self.directory.as_str(), "." | "..") && !self.directory.contains(['/', ':']),
+            "directory must be a single path component"
+        );
+        image_ref(&self.target_img_ref)?;
+        validate_provisioning(&mut self.session_launcher, &mut self.seeds)
+    }
+
+    pub(crate) fn apply(&self, config: &mut Config) {
+        config.image.expected_digest = Some(self.expected_digest);
+        config.image.target_img_ref = Some(self.target_img_ref.clone());
+        config
+            .homed
+            .session_launcher
+            .clone_from(&self.session_launcher);
+        config.seeds.clone_from(&self.seeds);
+    }
+}
+
+fn validate_provisioning(launcher: &mut Option<String>, seeds: &mut [Seed]) -> Result<()> {
+    normalize_optional(launcher);
+    if let Some(launcher) = launcher {
+        single_line("homed.sessionLauncher", launcher)?;
+    }
+    for (index, seed) in seeds.iter_mut().enumerate() {
+        seed.validate().with_context(|| format!("seeds[{index}]"))?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Deserialize)]
@@ -343,12 +400,33 @@ impl Config {
         for group in &self.homed.groups {
             validate_username(group).context("homed.groups")?;
         }
-        normalize_optional(&mut self.homed.session_launcher);
-        if let Some(launcher) = &self.homed.session_launcher {
-            single_line("homed.sessionLauncher", launcher)?;
-        }
-        for (index, seed) in self.seeds.iter_mut().enumerate() {
-            seed.validate().with_context(|| format!("seeds[{index}]"))?;
+        validate_provisioning(&mut self.homed.session_launcher, &mut self.seeds)?;
+        if let Some(editions) = &mut self.editions {
+            ensure!(editions.len() >= 2, "configure at least two editions");
+            ensure!(
+                self.image.expected_digest.is_none()
+                    && self.image.target_img_ref.is_none()
+                    && self.homed.session_launcher.is_none()
+                    && self.seeds.is_empty(),
+                "configure expectedDigest, targetImgRef, sessionLauncher and seeds per edition"
+            );
+            let mut names = BTreeSet::new();
+            let mut directories = BTreeSet::new();
+            for (index, edition) in editions.iter_mut().enumerate() {
+                edition
+                    .validate()
+                    .with_context(|| format!("editions[{index}]"))?;
+                ensure!(
+                    names.insert(&edition.name),
+                    "duplicate edition name: {}",
+                    edition.name
+                );
+                ensure!(
+                    directories.insert(&edition.directory),
+                    "duplicate edition directory: {}",
+                    edition.directory
+                );
+            }
         }
         if let Some(k3s) = &mut self.k3s {
             normalize_optional(&mut k3s.server_url);

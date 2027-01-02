@@ -30,7 +30,7 @@ use ratatui::layout::Rect;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::{SigId, low_level::unregister};
 
-use crate::config::{Cluster, Config, RootFs};
+use crate::config::{Cluster, Config, Edition, RootFs};
 use crate::disk::{self, Disk};
 use crate::image::ImageSource;
 use crate::{firmware, system::Mounts};
@@ -42,6 +42,7 @@ const REBOOT_DELAY: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Welcome,
+    Edition,
     Target,
     Identity,
     Timezone,
@@ -200,7 +201,10 @@ impl BootOptions {
 
 struct Wizard {
     config: Arc<Config>,
-    image: Arc<ImageSource>,
+    image: Option<Arc<ImageSource>>,
+    editions: Vec<Edition>,
+    edition_index: usize,
+    edition_error: Option<String>,
     cluster: Option<Arc<Cluster>>,
     page: Page,
     modal: Option<Modal>,
@@ -219,7 +223,7 @@ struct Wizard {
 
 pub(crate) fn run(
     config: Config,
-    image: ImageSource,
+    image: Option<ImageSource>,
     cluster: Option<Cluster>,
     mounts: &mut Mounts,
 ) -> Result<()> {
@@ -259,14 +263,21 @@ pub(crate) fn run(
 }
 
 impl Wizard {
-    fn new(config: Config, image: ImageSource, cluster: Option<Cluster>) -> Result<Self> {
+    fn new(
+        mut config: Config,
+        image: Option<ImageSource>,
+        cluster: Option<Cluster>,
+    ) -> Result<Self> {
         let minimum = config.minimum_bytes()?;
         let identity = IdentityDraft::new(&config);
         let zones = Zones::new(&config.identity.timezone)?;
         let options = BootOptions::new(minimum, config.partitions.root_fs);
         Ok(Self {
+            editions: config.editions.take().unwrap_or_default(),
+            edition_index: 0,
+            edition_error: None,
             config: Arc::new(config),
-            image: Arc::new(image),
+            image: image.map(Arc::new),
             cluster: cluster.map(Arc::new),
             page: Page::Welcome,
             modal: None,
@@ -449,16 +460,35 @@ impl Wizard {
             Action::Reboot => return Ok(Some(Exit::Reboot)),
             Action::Firmware => self.show_modal(Modal::Firmware),
             Action::Start => {
+                if self.page == Page::Welcome && !self.editions.is_empty() {
+                    self.goto(Page::Edition);
+                    return Ok(None);
+                }
+                if self.page == Page::Edition {
+                    let edition = &self.editions[self.cursor];
+                    let image = match ImageSource::bundled(&self.config.image, edition) {
+                        Ok(image) => image,
+                        Err(error) => {
+                            self.edition_error = Some(format!("{error:#}"));
+                            return Ok(None);
+                        }
+                    };
+                    edition.apply(Arc::make_mut(&mut self.config));
+                    self.image = Some(Arc::new(image));
+                    self.edition_index = self.cursor;
+                }
                 self.target = None;
                 self.zones.reset_filter();
                 self.options = BootOptions::new(self.minimum, self.config.partitions.root_fs);
-                self.scan.refresh(&self.image);
+                self.scan
+                    .refresh(self.image.as_ref().context("no image selected")?);
                 self.goto(Page::Target);
             }
             Action::Refresh if self.page == Page::Target => {
                 self.target = None;
                 self.cursor = 0;
-                self.scan.refresh(&self.image);
+                self.scan
+                    .refresh(self.image.as_ref().context("no image selected")?);
             }
             Action::ChooseDisk(index) if self.page == Page::Target => {
                 let Some(disk) = self.scan.disks.get(index) else {
@@ -511,7 +541,8 @@ impl Wizard {
             }
             Action::Back => match self.page {
                 Page::Welcome => return Ok(Some(Exit::Quit)),
-                Page::Target => self.goto(Page::Welcome),
+                Page::Target if !self.editions.is_empty() => self.goto(Page::Edition),
+                Page::Target | Page::Edition => self.goto(Page::Welcome),
                 Page::Install => match &mut self.installation {
                     Some(install) if install.running() && install.can_cancel() => {
                         self.show_modal(Modal::Cancel)
@@ -549,13 +580,19 @@ impl Wizard {
         if self.page == Page::Install {
             self.installation = None;
         }
-        if page == Page::Welcome {
+        if matches!(page, Page::Welcome | Page::Edition) {
             self.identity.clear_passwords();
+            if !self.editions.is_empty() {
+                self.scan = DiskScan::default();
+                self.target = None;
+                self.image = None;
+                self.edition_error = None;
+            }
         }
-        self.cursor = if page == Page::Target {
-            self.target.unwrap_or_default()
-        } else {
-            0
+        self.cursor = match page {
+            Page::Target => self.target.unwrap_or_default(),
+            Page::Edition => self.edition_index,
+            _ => 0,
         };
         self.page = page;
     }

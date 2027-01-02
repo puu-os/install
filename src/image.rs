@@ -16,7 +16,7 @@ use nix::sys::stat::makedev;
 use openssl::sha::sha256;
 use serde::Deserialize;
 
-use crate::config::{Image, image_ref, parse_digest};
+use crate::config::{Edition, Image, image_ref, parse_digest};
 use crate::system::{self, Log, Mounts, TempDir};
 
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
@@ -150,7 +150,7 @@ impl ImageSource {
             let path = path
                 .canonicalize()
                 .with_context(|| format!("find source image {}", path.display()))?;
-            return Self::local(config, path, live || container);
+            return Self::local(config.target_img_ref.as_deref(), path, live || container);
         }
         if container {
             let target = config
@@ -170,7 +170,33 @@ impl ImageSource {
         Self::booted(config).context(OFFLINE_SOURCE)
     }
 
-    fn local(config: &Image, path: PathBuf, copy_live_stores: bool) -> Result<Self> {
+    pub(crate) fn bundled(config: &Image, edition: &Edition) -> Result<Self> {
+        let path = config
+            .source_mount
+            .join(&edition.directory)
+            .join("image.tar");
+        let archive = path
+            .canonicalize()
+            .with_context(|| format!("find source image {}", path.display()))?;
+        ensure!(
+            archive == path && archive.is_file(),
+            "{} must be a regular archive without symlinks",
+            path.display()
+        );
+        let image = Self::local(
+            Some(&edition.target_img_ref),
+            archive,
+            in_live_environment() || in_container(),
+        )?;
+        ensure!(
+            image.target == edition.target_img_ref,
+            "image.manifest target_imgref does not match {}",
+            edition.name
+        );
+        Ok(image)
+    }
+
+    fn local(target: Option<&str>, path: PathBuf, copy_live_stores: bool) -> Result<Self> {
         let sidecar = path.with_file_name("image.manifest");
         let sidecar = match File::open(&sidecar) {
             Ok(file) => serde_json::from_slice::<Sidecar>(&read_manifest(file)?)
@@ -178,7 +204,7 @@ impl ImageSource {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Sidecar::default(),
             Err(error) => return Err(error).with_context(|| format!("open {}", sidecar.display())),
         };
-        let target = sidecar.target_imgref.or_else(|| config.target_img_ref.clone())
+        let target = sidecar.target_imgref.or_else(|| target.map(str::to_owned))
             .context("no target image reference: set image.targetImgRef or target_imgref in image.manifest")?;
         image_ref(&target)?;
         Ok(Self {

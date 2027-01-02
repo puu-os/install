@@ -62,8 +62,19 @@ fn run(args: Args) -> Result<()> {
     let cluster = config.take_cluster(args.k3s_role, args.k3s_token_file.as_deref())?;
     system::private_mount_namespace()?;
     let mut source_mounts = system::Mounts::default();
-    let source =
-        image::ImageSource::discover(&config.image, args.source_image, &mut source_mounts)?;
+    let source = if config.editions.is_some() {
+        ensure!(
+            args.source_image.is_none(),
+            "--source-image cannot override configured editions"
+        );
+        None
+    } else {
+        Some(image::ImageSource::discover(
+            &config.image,
+            args.source_image,
+            &mut source_mounts,
+        )?)
+    };
     ui::run(config, source, cluster, &mut source_mounts)
 }
 

@@ -558,7 +558,7 @@ impl Wizard {
         let mut install = Installation::new(&self.config, &options, self.cluster.as_deref());
         let failed = match install.spawn(
             Arc::clone(&self.config),
-            Arc::clone(&self.image),
+            Arc::clone(self.image.as_ref().context("no image selected")?),
             self.cluster.clone(),
             options,
         ) {

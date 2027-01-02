@@ -347,6 +347,18 @@ impl Wizard {
         match self.page {
             Page::Identity => self.identity.key(key),
             Page::Timezone => self.zones.key(key),
+            Page::Edition => {
+                if enter {
+                    return Some(Action::Start);
+                }
+                if let Some(index) =
+                    widgets::navigate(key.code, self.cursor, self.editions.len(), |_| true)
+                {
+                    self.cursor = index;
+                    self.edition_error = None;
+                }
+                None
+            }
             Page::Target => {
                 let len = self.scan.disks.len();
                 let available = |index| self.disk_available(index);
@@ -414,8 +426,13 @@ impl Wizard {
                 "Up/Down move   Enter select   Esc quit",
                 None,
             ),
+            Page::Edition => (
+                "Select Edition".into(),
+                "Up/Down move   Enter select   Esc back",
+                None,
+            ),
             Page::Target => (
-                "Target Drive".into(),
+                self.edition_title("Target Drive"),
                 "Up/Down move   Enter select   Ctrl-R rescan   Esc back",
                 Some(0),
             ),
@@ -435,7 +452,7 @@ impl Wizard {
                 Some(3),
             ),
             Page::Review => (
-                "Review Installation".into(),
+                self.edition_title("Review Installation"),
                 "Up/Down move   Enter select   Esc back",
                 Some(4),
             ),
@@ -482,16 +499,37 @@ impl Wizard {
         match self.page {
             Page::Welcome => {
                 let name = self.config.branding.name.as_str();
-                let brand = match self.image.version.as_deref() {
+                let brand = match self
+                    .image
+                    .as_ref()
+                    .and_then(|image| image.version.as_deref())
+                {
                     Some(version) => Cow::Owned(format!("{name} {}", terminal_text(version))),
                     None => Cow::Borrowed(name),
                 };
                 frame.render_widget(Line::from(brand).fg(ACCENT), row(body, 0));
                 frame.render_widget(
-                    Line::from(format!("Image: {}", self.image.display_reference())),
+                    Line::from(match &self.image {
+                        Some(image) => format!("Image: {}", image.display_reference()),
+                        None => "Choose an edition before selecting a drive.".into(),
+                    }),
                     row(body, 1),
                 );
                 menu(frame, below(body, 3), &WELCOME, self.cursor);
+            }
+            Page::Edition => {
+                let (message, color) = match &self.edition_error {
+                    Some(error) => (terminal_text(error), ERROR),
+                    None => (self.editions[self.cursor].description.clone(), ACCENT),
+                };
+                paragraph(frame, Rect { height: 3, ..body }, message, color);
+                widgets::rows(
+                    frame,
+                    below(body, 4),
+                    self.editions.len(),
+                    Some(self.cursor),
+                    |index| Line::from(self.editions[index].name.as_str()),
+                );
             }
             Page::Target => self.draw_target(frame, body),
             Page::Identity => self.identity.draw(frame, body),
@@ -531,6 +569,13 @@ impl Wizard {
         }
         if let Some(modal) = self.modal {
             self.draw_modal(frame, modal);
+        }
+    }
+
+    fn edition_title(&self, title: &'static str) -> Cow<'_, str> {
+        match self.editions.get(self.edition_index) {
+            Some(edition) => format!("{title} — {}", edition.name).into(),
+            None => title.into(),
         }
     }
 

@@ -58,10 +58,40 @@ override the update reference (`target_imgref`), set a display version
 (`version`), or select an image from a multi-image OCI archive (`imgref`). If
 verification fails, the installer stops without trying another source.
 
-Without `--source-image`, the installer looks for `image.tar` in
+Without `--source-image` or `editions`, the installer looks for `image.tar` in
 `image.sourceMount`. If the archive is missing and the installer is running
 outside a container, it looks for media labeled `image.sourceLabel` and mounts
 it read-only.
+
+### Bundled editions
+
+To offer a choice before drive selection, configure at least two editions.
+Place each `image.tar` in its own directory under the mounted
+`image.sourceMount`. For example, on x64:
+
+```yaml
+editions:
+  - name: Puu OS Core
+    description: Minimal system without a desktop
+    directory: core
+    targetImgRef: quay.io/puu/puu-core-x64:latest
+    expectedDigest: "sha256:REPLACE_WITH_CORE_MANIFEST_DIGEST"
+  - name: Puu OS GNOME
+    description: Graphical desktop environment
+    directory: gnome
+    targetImgRef: quay.io/puu/puu-gnome-x64:latest
+    expectedDigest: "sha256:REPLACE_WITH_GNOME_MANIFEST_DIGEST"
+    sessionLauncher: gnome
+```
+
+Use distinct names and directory names. Set each digest from the trusted
+manifest for that edition. A sibling `image.manifest` may select the archive
+entry, but its `target_imgref`, if present, must match `targetImgRef`.
+
+Set `targetImgRef`, `expectedDigest`, and any `sessionLauncher` or `seeds` on
+each edition instead of in the shared settings. The installer verifies the
+selected manifest before partitioning. It does not search for labeled media,
+download an image, or accept `--source-image` in this mode.
 
 ### Chained install from a booted host
 
