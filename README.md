@@ -65,29 +65,27 @@ it read-only.
 
 ### Chained install from a booted host
 
-If there is no local source on an installed host, the installer gets the
-running deployment's manifest digest from `bootc status`. This requires
-registry access, `skopeo`, and space for a temporary image copy in `/var/cache`.
-The installer applies the host's containers image policy and verifies the copy
-before writing the destination GPT, then installs from that copy. If the image
-cannot be fetched or verified, use a
+On an installed host without a local source, the installer reads the running
+deployment's manifest digest from `bootc status`. It needs registry access,
+`skopeo`, and space in `/var/cache` for a temporary image copy. It applies the
+host's containers image policy, verifies the copy before writing the destination
+GPT, then installs from the copy. If fetching or verification fails, use a
 [trusted OCI archive](#live-or-offline-source).
 
-The installer keeps the booted image's tracking reference for updates. If that
-reference is digest-pinned, set `image.targetImgRef` to a registry tracking
-reference for updates. The running and source drives cannot be selected. The
-installer does not copy users, settings, or data from the installed host. A
-container without a local source uses its own image.
+Updates follow the booted image's tracking reference. If pinned to a digest,
+set `image.targetImgRef` to a registry tracking reference. The running and
+source drives are unavailable as targets. No users, settings, or data are
+copied from the host. A container without a local source uses its own image.
 
 ### Review and confirm
 
 Select the drive and confirm its path. Enter the first user's details and
-choose the time zone. In System Options, select ext4 or XFS, toggle any other
-options, then continue to review. Press Esc to go back. Selecting **Start
-installation** on the review screen starts preflight. Esc can still prevent
-writes until the installer begins partitioning. Secure Boot key enrollment
-requires firmware Setup Mode. Hibernation reserves disk swap and disables zram.
-Smaller drives may not have enough room for swap.
+choose the time zone. In System Options, choose ext4 or XFS and adjust other
+settings. Secure Boot key enrollment requires firmware Setup Mode. Hibernation
+reserves disk swap and disables zram. Smaller drives may lack room for swap.
+
+On the review screen, press Esc to go back or select **Start installation**
+to begin preflight. Esc can still prevent writes until partitioning begins.
 
 Page Up and Page Down scroll the recent output. Left and Right scroll long
 lines. The full log is at `/run/puu-install/install.log` on the host. Copy it
@@ -129,15 +127,15 @@ kernelArgs: []
 serialConsole: {}
 ```
 
-- Partition sizes use positive integers with `K`, `M`, `G`, `T`, or `P`
-  binary units. Partition 1 is the FAT32 EFI System Partition (`/boot`),
-  partition 2 is root, and partition 3 is swap if hibernation is enabled. Root
-  takes the remaining space and includes `/var/home`, where the image's
-  `/home` points. Set `partitions.rootFs` to `ext4` or `xfs` to preselect it.
-  If omitted or set to `null`, neither filesystem is preselected.
-- Separate home partitions are unsupported. Remove `partitions.home` or set it
-  to `null`; other values are rejected before disk writes. The legacy
-  `labels.home` key does not affect the partition layout.
+- Use positive integer sizes with binary units `K`, `M`, `G`, `T`, or `P`.
+  Partition 1 is the FAT32 EFI System Partition (`/boot`). Partition 3 is
+  swap, present only with hibernation. Root (partition 2) takes the remaining
+  space and includes `/var/home`, where the image's `/home` points.
+- `partitions.rootFs` preselects `ext4` or `xfs`. Omit it or use `null` for
+  no preselection.
+- Separate home partitions are unsupported. Omit `partitions.home` or use
+  `null`; other values are rejected before disk writes. The legacy
+  `labels.home` key does not affect the layout.
 - `image.expectedDigest` is required for a local source. Use `sha256:` followed
   by 64 hexadecimal digits.
 - Each entry in `seeds` needs `name`, `target` (below `/var`), and either
