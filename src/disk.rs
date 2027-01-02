@@ -138,6 +138,14 @@ fn sysfs_node(rdev: u64) -> Result<PathBuf> {
         .with_context(|| format!("resolve {}", path.display()))
 }
 
+fn backing_device(meta: &fs::Metadata) -> u64 {
+    if meta.file_type().is_block_device() {
+        meta.rdev()
+    } else {
+        meta.dev()
+    }
+}
+
 fn protected_disks(source: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
     let mut disks = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -152,12 +160,7 @@ fn protected_disks(source: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
     {
         match path.metadata() {
             Ok(meta) => {
-                let device = if meta.file_type().is_block_device() {
-                    meta.rdev()
-                } else {
-                    meta.dev()
-                };
-                protect_device(device, &mut disks, &mut seen)
+                protect_device(backing_device(&meta), &mut disks, &mut seen)
                     .with_context(|| format!("identify the drive backing {}", path.display()))?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -209,12 +212,7 @@ fn protect_node(
             let meta = path
                 .metadata()
                 .with_context(|| format!("inspect loop backing file {}", path.display()))?;
-            let device = if meta.file_type().is_block_device() {
-                meta.rdev()
-            } else {
-                meta.dev()
-            };
-            return protect_device(device, disks, seen);
+            return protect_device(backing_device(&meta), disks, seen);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(error).with_context(|| format!("read {}", backing.display())),
