@@ -1,6 +1,6 @@
 {
   "name": "@puu/install-linux-x64",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Puu OS installer (Linux x64 AppImage)",
   "license": "GPL-2.0-or-later",
   "repository": {

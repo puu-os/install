@@ -1,6 +1,6 @@
 {
   "name": "@puu/install",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Puu OS install",
   "license": "GPL-2.0-or-later",
   "repository": {
@@ -23,8 +23,8 @@
     "linux"
   ],
   "optionalDependencies": {
-    "@puu/install-linux-arm64": "1.4.2",
-    "@puu/install-linux-x64": "1.4.2"
+    "@puu/install-linux-arm64": "1.4.3",
+    "@puu/install-linux-x64": "1.4.3"
   },
   "publishConfig": {
     "access": "public"
