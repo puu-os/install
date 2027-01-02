@@ -47,6 +47,11 @@ for package_dir in "${package_dirs[@]}"; do
       }
     });
   ' "$name" "$version" "$file"
+  if [[ "$package_dir" == npm/* ]]; then
+    image="$assets/puu-install-$version-${package_dir#npm/}.AppImage"
+    tar -xOf "$path" package/bin/puu-install | cmp - "$image" \
+      || { printf 'npm installer differs from %s\n' "$image" >&2; exit 1; }
+  fi
   archives+=("$path")
 done
 

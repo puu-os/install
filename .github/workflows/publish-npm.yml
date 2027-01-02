@@ -50,7 +50,7 @@ jobs:
           test "$(gh release view "$VERSION" --json isDraft --jq .isDraft)" = true
           mkdir -p "$RUNNER_TEMP/npm-release"
           gh release download "$VERSION" --dir "$RUNNER_TEMP/npm-release" \
-            --pattern '*.tgz' --pattern '*.tgz.sha256'
+            --pattern '*.tgz' --pattern '*.tgz.sha256' --pattern '*.AppImage'
       - name: Verify all tarballs before publishing any
         env:
           VERSION: ${{ inputs.version }}
