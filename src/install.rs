@@ -552,7 +552,7 @@ fn configure_mounts(etc: &Path, layout: &Layout) -> Result<()> {
         }
         writeln!(
             out,
-            "PARTUUID={} /boot vfat fmask=0177,dmask=0077,noexec,nosuid,nodev 0 2",
+            "PARTUUID={} /boot vfat {ESP_MOUNT_OPTIONS},noexec,nosuid,nodev 0 2",
             layout.esp.part_uuid,
         )?;
         if let Some(swap) = &layout.swap {
