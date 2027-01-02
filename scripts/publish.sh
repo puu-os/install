@@ -13,8 +13,8 @@ source "$script_dir/project-version.sh"
 # shellcheck source=sha256.sh
 source "$script_dir/sha256.sh"
 
-# shellcheck source=static-elf.sh
-source "$script_dir/static-elf.sh"
+# shellcheck source=runtime.sh
+source "$script_dir/runtime.sh"
 
 GH="${GH:-gh}"
 NODE="${NODE:-node}"
@@ -126,7 +126,7 @@ stage_github_release() {
   local asset name downloaded
   local missing=()
   local assets=()
-  for pattern in "$workdir"/release/*.elf "$workdir"/release/*.sha256 \
+  for pattern in "$workdir"/release/*.AppImage "$workdir"/release/*.sha256 \
     "$workdir"/release/*.commit "$workdir"/release/*.tgz "$workdir"/release/SHA256SUMS; do
     [[ -f "$pattern" ]] && assets+=("$pattern")
   done
@@ -204,6 +204,19 @@ wait_for_npm_workflow() {
   done
 }
 
+verify_appimage() {
+  local platform=$1 image=$2 runtime_digest
+  local runtime_size runtime_sha runtime_arch
+  read -r runtime_arch runtime_size runtime_sha < <(runtime_info "$platform")
+  [[ $(<"$image.commit") == "$tag_commit" ]] \
+    || die "$image was not built from tag $version"
+  [[ $(<"$image.sha256") == "$(sha256_digest "$image")  ${image##*/}" ]] \
+    || die "checksum mismatch: $image"
+  runtime_digest=$(head -c "$runtime_size" "$image" | "${SHA256[@]}" | awk '{print $1}')
+  [[ "$runtime_digest" == "$runtime_sha" && $(od -An -tx1 -j "$runtime_size" -N4 "$image" | tr -d '[:space:]') == 68737173 ]] \
+    || die "expected a $runtime_arch AppImage: $image"
+}
+
 complete_release() {
   local status=0 is_draft
 
@@ -223,7 +236,7 @@ complete_release() {
   printf 'published puu-install %s\n' "$version"
 }
 
-for command in "$GH" "$NODE" "$NPM" git tar "$READELF"; do
+for command in "$GH" "$NODE" "$NPM" git tar head od tr; do
   require_command "$command"
 done
 
@@ -273,7 +286,11 @@ git for-each-ref --format='%(contents:subject)%0a%0a%(contents:body)' \
 if github_release_exists; then
   printf 'verifying staged puu-install %s\n' "$version"
   github_retry "$GH" release download "$version" --pattern '*.tgz' \
-    --pattern '*.tgz.sha256' --dir "$workdir/release"
+    --pattern '*.tgz.sha256' --pattern '*.AppImage' --pattern '*.AppImage.sha256' \
+    --pattern '*.AppImage.commit' --dir "$workdir/release"
+  for platform in "${platforms[@]}"; do
+    verify_appimage "$platform" "$workdir/release/puu-install-$version-$platform.AppImage"
+  done
   complete_release
   exit 0
 fi
@@ -301,7 +318,7 @@ npm_package_dirs=()
 for platform in "${platforms[@]}"; do
   binary="puu-install"
   source_bin="npm/$platform/bin/$binary"
-  asset="puu-install-$version-$platform.elf"
+  asset="puu-install-$version-$platform.AppImage"
   asset_path="artifacts/$asset"
   checksum_path="$asset_path.sha256"
   commit_path="$asset_path.commit"
@@ -311,16 +328,7 @@ for platform in "${platforms[@]}"; do
     continue
   fi
 
-  read -r expected_digest expected_asset extra <"$checksum_path"
-  [[ -n "$expected_digest" && "$expected_asset" == "$asset" && -z "${extra:-}" ]] \
-    || die "invalid checksum file: $checksum_path"
-  actual_digest="$("${SHA256[@]}" "$asset_path" | awk '{print $1}')"
-  [[ "$actual_digest" == "$expected_digest" ]] \
-    || die "checksum mismatch: $asset_path"
-  [[ "$(<"$commit_path")" == "$tag_commit" ]] \
-    || die "$asset was not built from tag $version"
-
-  check_static_elf "$platform" "$source_bin"
+  verify_appimage "$platform" "$asset_path"
   cmp "$source_bin" "$asset_path" >/dev/null \
     || die "$source_bin differs from $asset_path"
 
@@ -350,7 +358,7 @@ NPM="$NPM" NODE="$NODE" scripts/publish-npm-provenance.sh preflight "$version" "
 (
   cd "$workdir/release"
   rm -f SHA256SUMS
-  for f in *.elf *.tgz; do
+  for f in *.AppImage *.tgz; do
     [[ -f "$f" ]] || continue
     "${SHA256[@]}" "$f"
   done | sort -k2 > SHA256SUMS

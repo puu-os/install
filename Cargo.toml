@@ -21,7 +21,7 @@ gpt = "4.1"
 hex = "0.4"
 nix = { version = "0.32", features = ["fs", "ioctl", "mount", "process", "reboot", "sched", "signal", "user"] }
 object = { version = "0.39", default-features = false, features = ["pe", "read_core", "std", "unaligned"] }
-openssl = { version = "0.10", features = ["vendored"] }
+openssl = "0.10"
 path-clean = "1.0"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 scopeguard = "1.2"

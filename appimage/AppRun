@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) Opinsys Oy 2026
+
+set -eu
+
+appdir=${0%/*}
+if [ ! -e /usr/share/puu-install/config.yaml ]; then
+  export PUU_INSTALL_CONFIG="${PUU_INSTALL_CONFIG-$appdir/usr/share/puu-install/config.yaml}"
+fi
+exec "$appdir/usr/bin/puu-install" "$@"

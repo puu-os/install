@@ -9,12 +9,8 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$script_dir/project-version.sh"
 # shellcheck source=sha256.sh
 source "$script_dir/sha256.sh"
-# shellcheck source=static-elf.sh
-source "$script_dir/static-elf.sh"
-
-CARGO_ZIGBUILD="${CARGO_ZIGBUILD:-cargo-zigbuild}"
 NODE="${NODE:-node}"
-for command in "$CARGO_ZIGBUILD" "$NODE" "$READELF" zig git tar perl make; do
+for command in "$NODE" git tar; do
   command -v "$command" >/dev/null || { printf 'required command not found: %s\n' "$command" >&2; exit 1; }
 done
 command -v sha256sum >/dev/null || command -v shasum >/dev/null || {
@@ -50,14 +46,12 @@ fi
 version="$(read_project_version "$src/Cargo.toml")"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 platforms=("$@")
-if (($# == 0)); then platforms=(linux-x64 linux-arm64); fi
+if (($# == 0)); then platforms=(linux-arm64 linux-x64); fi
 for platform in "${platforms[@]}"; do
   case "$platform" in
-    linux-x64) arch=x86_64 ;;
-    linux-arm64) arch=aarch64 ;;
+    linux-x64|linux-arm64) ;;
     *) printf 'unsupported platform: %s\n' "$platform" >&2; exit 1 ;;
   esac
-  target="$arch-unknown-linux-musl"
   "$NODE" -e '
     const [mainPath, platformPath, version] = process.argv.slice(1);
     const main = require(mainPath);
@@ -67,22 +61,22 @@ for platform in "${platforms[@]}"; do
       throw new Error("npm versions do not match Cargo.toml (" + version + ")");
     }
   ' "$src/package.json" "$src/npm/$platform/package.json" "$version"
-  (
-    cd "$src"
-    "$CARGO_ZIGBUILD" zigbuild --locked --release --target "$target" --target-dir "$build"
-  )
-  binary="$build/$target/release/puu-install"
-  check_static_elf "$platform" "$binary"
-  asset="puu-install-$version-$platform.elf"
-  install -Dm755 "$binary" "$work/artifacts/$asset"
+done
+
+mkdir "$work/artifacts"
+"$src/scripts/build.sh" "$work/artifacts" "${platforms[@]}"
+for platform in "${platforms[@]}"; do
+  asset="puu-install-$version-$platform.AppImage"
   write_sha256_sidecar "$work/artifacts/$asset"
   if [[ -n "$commit" ]]; then printf '%s\n' "$commit" >"$work/artifacts/$asset.commit"; fi
 done
 
 for platform in "${platforms[@]}"; do
-  asset="puu-install-$version-$platform.elf"
-  install -Dm755 "$work/artifacts/$asset" "$output/npm/$platform/bin/puu-install"
-  install -Dm755 "$work/artifacts/$asset" "$output/artifacts/$asset"
+  asset="puu-install-$version-$platform.AppImage"
+  mkdir -p "$output/npm/$platform/bin" "$output/artifacts"
+  install -m755 "$work/artifacts/$asset" "$output/npm/$platform/bin/puu-install"
+  install -m755 "$work/artifacts/$asset" "$output/artifacts/$asset"
+  ln -sf "$asset" "$output/artifacts/puu-install-$platform.AppImage"
   install -m644 "$work/artifacts/$asset.sha256" "$output/artifacts/$asset.sha256"
   if [[ -n "$commit" ]]; then
     install -m644 "$work/artifacts/$asset.commit" "$output/artifacts/$asset.commit"
@@ -92,5 +86,5 @@ for platform in "${platforms[@]}"; do
 done
 (
   cd "$output/artifacts"
-  sort -k2 puu-install-"$version"-linux-*.elf.sha256 > SHA256SUMS
+  sort -k2 puu-install-"$version"-linux-*.AppImage.sha256 > SHA256SUMS
 )

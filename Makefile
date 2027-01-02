@@ -2,12 +2,11 @@
 # Copyright (C) Opinsys Oy 2026
 
 CARGO ?= cargo
-CARGO_ZIGBUILD ?= cargo-zigbuild
-CONTAINER ?= docker
+CONTAINER ?= $(if $(filter Darwin,$(shell uname -s)),container,docker)
 CARGO_TARGET_DIR ?= $(CURDIR)/build/rust
-export CARGO CARGO_ZIGBUILD CARGO_TARGET_DIR
+export CARGO CARGO_TARGET_DIR CONTAINER
 
-.PHONY: default help all check clippy test ci format package container-build publish clean
+.PHONY: default help all check clippy test ci format package appimage container-build publish clean
 
 default: help
 
@@ -32,8 +31,10 @@ ci: ## Run the local CI script
 format: ## Reformat the Rust sources
 	$(CARGO) fmt --all
 
-package: ## Package static Linux binaries from clean HEAD for x64 and arm64
+package: ## Package Linux x64 and arm64 AppImages from clean HEAD
 	./scripts/package.sh $(PACKAGE_ARGS)
+
+appimage: package ## Build the standalone installer AppImages
 
 container-build: ## Build and check the installer in Linux containers
 	CONTAINER="$(CONTAINER)" ./scripts/build.sh

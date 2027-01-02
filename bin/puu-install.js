@@ -45,7 +45,10 @@ function resolveBinary() {
 }
 
 try {
-  execFileSync(resolveBinary(), process.argv.slice(2), { stdio: 'inherit' });
+  execFileSync(resolveBinary(), process.argv.slice(2), {
+    stdio: 'inherit',
+    env: { ...process.env, APPIMAGE_EXTRACT_AND_RUN: '1' },
+  });
 } catch (err) {
   if (typeof err.status === 'number') {
     process.exit(err.status);

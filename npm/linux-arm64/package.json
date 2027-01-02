@@ -1,7 +1,7 @@
 {
   "name": "@puu/install-linux-arm64",
   "version": "1.4.1",
-  "description": "Puu OS installer (static Linux ARM64 binary)",
+  "description": "Puu OS installer (Linux arm64 AppImage)",
   "license": "GPL-2.0-or-later",
   "repository": {
     "type": "git",

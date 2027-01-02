@@ -17,13 +17,22 @@ Boot a Linux host in UEFI mode and use a terminal at least 64 columns wide and
 20 rows tall. Install `bootc`, `bootctl`, and `mkfs.fat`, plus `mke2fs` for ext4
 or `mkfs.xfs` for XFS. Hibernation requires `mkswap`.
 
-Use the static Linux executable for x86-64 or ARM64. With Node.js 18 or later,
-`npm install -g @puu/install` installs the launcher and matching executable.
+Download the x64 or arm64 AppImage from the
+[release page](https://github.com/puu-os/install/releases) and verify its
+SHA-256 checksum before running it. See
+[standalone AppImages](#standalone-appimages) for an example. With Node.js
+18 or later, you can also use npm:
 
-Run `sudo puu-install`. The default configuration file is
-`/usr/share/puu-install/config.yaml`. Set `PUU_INSTALL_CONFIG` to use another
-file, or pass `--config-path FILE` to override both. See the
-[configuration reference](#configuration-reference) for defaults.
+```sh
+npm install -g @puu/install
+sudo puu-install
+```
+
+The installer reads `/usr/share/puu-install/config.yaml`. If that file is
+absent, the AppImage and npm launcher use bundled defaults. Set
+`PUU_INSTALL_CONFIG` to choose another file or pass `--config-path FILE` to
+override both. See the
+[configuration reference](#configuration-reference).
 
 ### Live or offline source
 
@@ -165,16 +174,39 @@ not the full root filesystem or optional disk swap.
 
 ## Build and test
 
-Build with Rust 1.95 or newer, Make, a C toolchain, and Perl for vendored
-OpenSSL. With ShellCheck installed, run `make ci` to check formatting, run
-Clippy and tests, build the binary, and smoke-test the CLI without accessing
-drives. Run `make help` for the target list.
+Building on Linux requires Rust 1.95 or newer, Make, a C toolchain,
+`pkg-config` and the OpenSSL 3 development files. Install ShellCheck and run
+`make ci` to check formatting, run Clippy and tests, build the binary and
+smoke-test the CLI without accessing drives. Run `make help` for all targets.
 
-`make package` builds from a clean Git revision. Install Zig, `cargo-zigbuild`,
-both `*-unknown-linux-musl` Rust targets (`x86_64` and `aarch64`), Node.js,
-and GNU binutils. Static executables and checksum files go into `artifacts/`;
-the npm packages stage their executables in `npm/*/bin/`. To package local
-edits, run `make package PACKAGE_ARGS=--working-tree` (no commit attestation).
+On macOS, use `gmake` instead of `make`. Run `gmake ci` to check Linux arm64
+and x64 in containers. CI and packaging use Apple container by default. Set
+`CONTAINER=docker` to use Docker instead.
+
+### Standalone AppImages
+
+Run `make package` from a clean checkout with Git, Node.js and Docker or
+Apple container. The engine must run both Linux architectures.
+For local edits, run `make package PACKAGE_ARGS=--working-tree`. These builds
+have no commit attestation and cannot be published.
+
+The build downloads and checks the pinned Type 2 runtime for each platform.
+Each AppImage contains the installer, shared OpenSSL 3 libraries and
+`libgcc_s`. The host supplies glibc. The build checks library resolution and
+runs the packaged installer with `--version`.
+
+`artifacts/` contains versioned x64 and arm64 AppImages, SHA-256 checksums
+and, for clean builds, the source commit IDs. The npm packages stage the
+same images in `npm/*/bin/`. For a local x64 build, run:
+
+```sh
+(cd artifacts && sha256sum -c SHA256SUMS)
+sudo ./artifacts/puu-install-linux-x64.AppImage --config-path install.yaml
+```
+
+Without FUSE, put `--appimage-extract-and-run` before the installer options.
+The npm launcher uses extraction mode. When running as root, use a private,
+root-owned `TMPDIR` for extraction.
 
 ## License
 

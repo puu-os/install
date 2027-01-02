@@ -5,7 +5,7 @@ FROM rust:1.95.0-bookworm
 
 RUN apt-get -o APT::Retries=3 update \
     && apt-get -o APT::Retries=3 install -y --no-install-recommends \
-        perl shellcheck \
+        curl libssl-dev pkg-config shellcheck squashfs-tools \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup component add clippy rustfmt
 

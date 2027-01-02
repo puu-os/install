@@ -5,6 +5,11 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  exec ./scripts/build.sh
+fi
+
 CARGO="${CARGO:-cargo}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/build/rust}"
 for tool in "$CARGO" shellcheck; do
@@ -15,7 +20,7 @@ done
 "$CARGO" clippy --locked --all-targets -- -D warnings
 "$CARGO" test --locked
 "$CARGO" build --locked
-shellcheck -x -P SCRIPTDIR scripts/*.sh
+shellcheck -x -P SCRIPTDIR scripts/*.sh appimage/AppRun
 awk 'length > 80 { print FILENAME ":" FNR ": line exceeds 80 columns"; err = 1 }
      END { exit err }' README.md npm/*/README.md
 
